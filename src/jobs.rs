@@ -144,6 +144,7 @@ impl Drop for UserSlot {
 }
 
 /// Where the audio comes from.
+#[derive(Debug, PartialEq)]
 pub enum Source {
     /// A file the user sent to the bot.
     Telegram {
@@ -174,6 +175,7 @@ impl Source {
 }
 
 /// What the user sent us, already validated by the handler.
+#[derive(Debug, PartialEq)]
 pub struct Job {
     pub chat: ChatId,
     pub user: UserId,

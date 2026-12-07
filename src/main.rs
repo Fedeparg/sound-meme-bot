@@ -9,6 +9,7 @@ mod health;
 mod jobs;
 mod media;
 mod offer;
+mod persist;
 mod similar;
 mod status;
 mod storage;
