@@ -68,8 +68,9 @@ async fn main() -> anyhow::Result<()> {
     // tell the owner. Then mark this run as running.
     let unclean = health::mark_running(&cfg.data_dir)
         .with_context(|| format!("can't write to {}", cfg.data_dir.display()))?;
-    // Leftovers from a crash mid-job are useless: start with an empty scratch dir.
-    let _ = tokio::fs::remove_dir_all(cfg.work_dir()).await;
+    // Leftovers from a crash mid-job are useless (unfinished jobs start over):
+    // start with an empty scratch dir.
+    jobs::clear_scratch(&cfg).await;
     let pool = db::connect(&cfg.database_path()).await?;
 
     let state = AppState {
@@ -118,6 +119,19 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .endpoint(bot::on_message),
         );
+
+    // Jobs a previous run didn't finish (a deploy, a crash) go first: before
+    // new messages, so they keep their users' slots, and before the backfill,
+    // which waits for the same processing slots.
+    let resumed = persist::resume_all(&bot, &state).await?;
+    if resumed.resumed + resumed.gave_up + resumed.over_limit > 0 {
+        log::info!(
+            "unfinished jobs: {} resumed, {} given up, {} over the limit",
+            resumed.resumed,
+            resumed.gave_up,
+            resumed.over_limit
+        );
+    }
 
     // Fingerprint old sounds and clean up unanswered questions, in the background.
     offer::spawn_background(bot.clone(), state.clone());

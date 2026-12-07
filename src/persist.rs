@@ -31,10 +31,15 @@ use teloxide::{
     prelude::*,
     types::{FileId, MessageId},
 };
+use tokio::task::JoinHandle;
 
 use crate::{
-    jobs::{Job, Source},
+    AppState, TgBot,
+    jobs::{self, Job, Resume, Source, Tracked},
+    status::Status,
+    storage,
     text::Labels,
+    usage::{self, Event, Kind},
     youtube::{self, Clip, Span},
 };
 
@@ -42,6 +47,19 @@ use crate::{
 /// processing slot), not waiting in the queue, so a deploy while 200 files
 /// wait costs them nothing.
 pub const MAX_ATTEMPTS: u32 = 3;
+
+/// Shown in place of the status when a job comes back after a restart.
+pub const RESUMING_TEXT: &str = "🔄 The bot restarted. Picking your file up again…";
+
+pub const GAVE_UP_TEXT: &str = "❌ The bot stopped while working on this file several times \
+    in a row, so I gave up on it. Send it again later.";
+
+pub fn over_limit_text(limit: usize) -> String {
+    format!(
+        "❌ The bot restarted and you had more than {limit} files queued. \
+         Send this one again when the others are done."
+    )
+}
 
 /// A job read back from the database.
 pub struct SavedJob {
@@ -237,10 +255,105 @@ pub async fn load(pool: &SqlitePool) -> Result<Vec<SavedJob>> {
     Ok(jobs)
 }
 
+/// What [`resume_all`] did, for the log and for tests.
+#[derive(Default)]
+pub struct Resumed {
+    pub resumed: usize,
+    pub gave_up: usize,
+    pub over_limit: usize,
+    /// One task per job: the resumed jobs and the "gave up" messages.
+    pub tasks: Vec<JoinHandle<()>>,
+}
+
+/// Run every job a previous run left unfinished. Call it at startup, before
+/// the bot takes new messages: resumed jobs take their users' slots first.
+///
+/// Nothing here waits on Telegram (the `Throttle` sends about one message per
+/// second per chat): each job edits its status in its own task.
+pub async fn resume_all(bot: &TgBot, state: &AppState) -> Result<Resumed> {
+    let mut out = Resumed::default();
+    for saved in load(&state.pool).await? {
+        let user = saved.job.user;
+        if saved.attempts >= MAX_ATTEMPTS {
+            // Delete first: if telling the user fails or the bot dies again,
+            // the job is still gone.
+            delete(&state.pool, saved.id).await?;
+            log::warn!(
+                "giving up on job {} ({}) after {} attempts",
+                saved.id,
+                saved.job.source_unique_id,
+                saved.attempts
+            );
+            let failed = Event::new(Kind::Failed, user.0 as i64).detail("gave up after restarts");
+            usage::record(&state.pool, failed, usage::now()).await;
+            let owner_text = format!(
+                "⚠️ Sound bot: gave up on a job ({}) after it was interrupted {} times. \
+                 If the bot crashed each time, that file may be the cause.",
+                saved.job.source_unique_id, saved.attempts
+            );
+            storage::notify_owner(&state.cfg, &owner_text).await;
+            out.tasks
+                .push(tell(bot, state, &saved, GAVE_UP_TEXT.to_string()));
+            out.gave_up += 1;
+            continue;
+        }
+        // The limits hold across restarts. Normally nobody has more rows than
+        // their limit, but the admin can change (ADMIN_ID), and 200 queued
+        // files are not a normal user's to keep.
+        let limit = jobs::job_limit(&state.cfg, user);
+        let Some(slot) = state.queue.try_reserve(user, limit) else {
+            delete(&state.pool, saved.id).await?;
+            let refused = Event::new(Kind::Refused, user.0 as i64).detail("limit");
+            usage::record(&state.pool, refused, usage::now()).await;
+            out.tasks
+                .push(tell(bot, state, &saved, over_limit_text(limit)));
+            out.over_limit += 1;
+            continue;
+        };
+        let tracked = Tracked {
+            id: saved.id,
+            resume: Some(Resume {
+                status: saved.status,
+                voice: saved.voice,
+            }),
+        };
+        out.tasks.push(jobs::spawn(
+            bot.clone(),
+            state.clone(),
+            saved.job,
+            slot,
+            tracked,
+        ));
+        out.resumed += 1;
+    }
+    Ok(out)
+}
+
+/// Put `text` on the job's status message (or a new one), in the background.
+fn tell(bot: &TgBot, state: &AppState, saved: &SavedJob, text: String) -> JoinHandle<()> {
+    let (bot, activity) = (bot.clone(), state.activity.clone());
+    let (chat, about, status) = (saved.job.chat, saved.job.message, saved.status);
+    tokio::spawn(async move {
+        if let Err(e) = Status::resume(bot, chat, about, status, activity, &text).await {
+            log::warn!("could not tell chat {chat} about its job: {e}");
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{collections::HashMap, path::Path, time::Duration};
+
     use super::*;
-    use crate::{db, text};
+    use crate::{
+        db,
+        fake_telegram::{Fake, bot_for, fake_telegram, fake_telegram_with, restarted, state_in},
+        jobs::{
+            MAX_JOBS_PER_USER,
+            tests::{convert, make_clip},
+        },
+        text,
+    };
 
     fn tg(file: &str, unique: &str, user: u64) -> Job {
         Job {
@@ -262,6 +375,79 @@ mod tests {
         let sql = sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}"));
         let (n,): (i64,) = sqlx::query_as(sql).fetch_one(pool).await.unwrap();
         n
+    }
+
+    /// attempts, status message, voice message of job `id`, if it's there.
+    async fn row(pool: &SqlitePool, id: i64) -> Option<(i64, Option<i64>, Option<i64>)> {
+        sqlx::query_as(
+            "SELECT attempts, status_message_id, voice_message_id FROM jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Poll `check` until it holds (or fail after 10 s).
+    async fn until<F, Fut>(what: &str, mut check: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        for _ in 0..500 {
+            if check().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// A fake Telegram serving `a.wav` (and `a.mp3` if asked), and a fresh bot.
+    async fn world(dir: &Path, with_mp3: bool) -> (Fake, TgBot, AppState) {
+        let clips = dir.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        make_clip(&clips.join("a.wav"), "300+150*mod(floor(t*7)*5,11)");
+        let mut names = vec!["a.wav"];
+        if with_mp3 {
+            convert(&clips.join("a.wav"), &clips.join("a.mp3"));
+            names.push("a.mp3");
+        }
+        let files: HashMap<_, _> = names
+            .iter()
+            .map(|f| (format!("audio/{f}"), std::fs::read(clips.join(f)).unwrap()))
+            .collect();
+        let fake = fake_telegram_with(&[], files).await;
+        let bot = bot_for(&fake);
+        let state = state_in(&dir.join("data"), "50").await;
+        (fake, bot, state)
+    }
+
+    /// What `bot::enqueue` does with an accepted file.
+    async fn accept(bot: &TgBot, state: &AppState, job: Job) -> (i64, JoinHandle<()>) {
+        let id = insert(&state.pool, &job).await.unwrap().unwrap();
+        let slot = state
+            .queue
+            .try_reserve(job.user, MAX_JOBS_PER_USER)
+            .unwrap();
+        let task = jobs::spawn(bot.clone(), state.clone(), job, slot, Tracked::new(id));
+        (id, task)
+    }
+
+    /// As if the process died: the task stops wherever it is.
+    async fn kill(task: JoinHandle<()>) {
+        task.abort();
+        let _ = task.await;
+    }
+
+    async fn finish(r: Resumed) {
+        for t in r.tasks {
+            t.await.unwrap();
+        }
+    }
+
+    fn any_call_contains(fake: &Fake, method: &str, needle: &str) -> bool {
+        fake.calls_to(method).iter().any(|c| c.contains(needle))
     }
 
     // ---- the table on its own ----
@@ -414,5 +600,278 @@ mod tests {
         delete(&mut *tx, id).await.unwrap();
         tx.commit().await.unwrap();
         assert_eq!(count(&pool, "jobs").await, 0);
+    }
+
+    #[tokio::test]
+    async fn saving_a_sound_deletes_its_job_in_the_same_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_in(&dir.path().join("data"), "50").await;
+        let id = insert(&state.pool, &tg("a", "ua", 7))
+            .await
+            .unwrap()
+            .unwrap();
+        let original = dir.path().join("o.mka");
+        let labels = text::parse_labels("airhorn").unwrap();
+        let to_save = |job| jobs::ToSave {
+            source_unique_id: "ua",
+            added_by: 7,
+            original: &original,
+            original_bytes: 4,
+            duration_secs: 1.0,
+            labels: &labels,
+            voice_file_id: "v",
+            voice_unique_id: "vu",
+            fingerprint: None,
+            job,
+        };
+        std::fs::write(&original, b"fake").unwrap();
+        jobs::save(&state, &to_save(Some(id))).await.unwrap();
+        // No `persist::delete` after it: a kill right after the save can't
+        // leave the sound both saved and queued.
+        assert_eq!(count(&state.pool, "jobs").await, 0);
+
+        // A save that fails (here: a duplicate) leaves the job alone.
+        let id = insert(&state.pool, &tg("a", "ua", 7))
+            .await
+            .unwrap()
+            .unwrap();
+        std::fs::write(&original, b"fake").unwrap();
+        assert!(jobs::save(&state, &to_save(Some(id))).await.is_err());
+        assert_eq!(count(&state.pool, "jobs").await, 1);
+    }
+
+    // ---- restarts, against a fake Telegram and the real ffmpeg ----
+
+    #[tokio::test]
+    async fn a_job_killed_mid_way_runs_again_after_a_restart_and_is_saved_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, bot, before) = world(dir.path(), false).await;
+        // Hold the save lock so the job stops right before saving: downloaded,
+        // converted and its voice sent. Then kill it there.
+        let lock = before.save_lock.clone().lock_owned().await;
+        let (id, task) = accept(&bot, &before, tg("a.wav", "ua", 7)).await;
+        until("the voice to be sent", || async {
+            matches!(row(&before.pool, id).await, Some((_, _, Some(_))))
+        })
+        .await;
+        kill(task).await;
+        drop(lock);
+        assert_eq!(
+            row(&before.pool, id).await,
+            Some((1, Some(7), Some(101))),
+            "the row survives, with its attempt, status and voice"
+        );
+        // A real kill also leaves the scratch folder behind (abort cleaned this
+        // one up): the next start must not need it, or trip over it.
+        let stale = before.cfg.work_dir().join(".tmpOLD");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("input"), b"half a download").unwrap();
+
+        let after = restarted(&before);
+        jobs::clear_scratch(&after.cfg).await;
+        assert!(!after.cfg.work_dir().exists(), "leftovers are gone");
+        let resumed = resume_all(&bot, &after).await.unwrap();
+        assert_eq!(
+            (resumed.resumed, resumed.gave_up, resumed.over_limit),
+            (1, 0, 0)
+        );
+        finish(resumed).await;
+
+        assert_eq!(count(&after.pool, "sounds").await, 1, "saved once");
+        assert_eq!(count(&after.pool, "jobs").await, 0, "and no longer queued");
+        assert!(after.cfg.data_dir.join("originals/ua.mka").is_file());
+        assert!(
+            any_call_contains(&fake, "editMessageText", "restarted"),
+            "the old status says it resumes"
+        );
+        assert!(
+            any_call_contains(&fake, "deleteMessage", "\"message_id\":101"),
+            "the unsaved voice from before is deleted"
+        );
+        assert_eq!(fake.calls_to("sendVoice").len(), 2, "one per run");
+        assert!(any_call_contains(
+            &fake,
+            "editMessageCaption",
+            "\"message_id\":102"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_job_that_keeps_killing_the_bot_is_given_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, bot, first) = world(dir.path(), false).await;
+        let mut lock = first.save_lock.clone().lock_owned().await;
+        let (id, mut task) = accept(&bot, &first, tg("a.wav", "ua", 7)).await;
+        let mut state = first;
+        for attempt in 1..=MAX_ATTEMPTS {
+            // The attempt is committed before any work: dying right after counts.
+            until("the attempt to be counted", || async {
+                row(&state.pool, id).await.unwrap().0 == attempt as i64
+            })
+            .await;
+            kill(task).await;
+            drop(lock);
+            state = restarted(&state);
+            lock = state.save_lock.clone().lock_owned().await;
+            let resumed = resume_all(&bot, &state).await.unwrap();
+            if attempt < MAX_ATTEMPTS {
+                assert_eq!((resumed.resumed, resumed.gave_up), (1, 0), "{attempt}");
+                task = resumed.tasks.into_iter().next().unwrap();
+            } else {
+                assert_eq!((resumed.resumed, resumed.gave_up), (0, 1));
+                finish(resumed).await;
+                break;
+            }
+        }
+        drop(lock);
+        assert_eq!(
+            count(&state.pool, "jobs").await,
+            0,
+            "gone, not retried forever"
+        );
+        assert_eq!(count(&state.pool, "sounds").await, 0);
+        assert!(any_call_contains(&fake, "editMessageText", "gave up"));
+        let (detail,): (String,) =
+            sqlx::query_as("SELECT detail FROM events WHERE kind = 'failed'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(detail, "gave up after restarts");
+        // And the next start has nothing left to do.
+        let again = resume_all(&bot, &restarted(&state)).await.unwrap();
+        assert_eq!((again.resumed, again.gave_up), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_job_that_fails_is_finished_and_never_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_telegram(&[]).await; // serves no files: the download fails
+        let bot = bot_for(&fake);
+        let state = state_in(&dir.path().join("data"), "50").await;
+        let (_, task) = accept(&bot, &state, tg("missing.wav", "um", 7)).await;
+        task.await.unwrap();
+        assert_eq!(count(&state.pool, "jobs").await, 0);
+        assert!(any_call_contains(&fake, "editMessageText", "❌"));
+        let resumed = resume_all(&bot, &restarted(&state)).await.unwrap();
+        assert_eq!(resumed.resumed, 0);
+    }
+
+    #[tokio::test]
+    async fn a_resumed_job_whose_sound_was_saved_meanwhile_is_not_saved_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, bot, state) = world(dir.path(), false).await;
+        // Someone else saved this file...
+        let (_, task) = accept(&bot, &state, tg("a.wav", "ua", 8)).await;
+        task.await.unwrap();
+        // ...and a killed run left the same file queued for user 7.
+        let id = insert(&state.pool, &tg("a.wav", "ua", 7))
+            .await
+            .unwrap()
+            .unwrap();
+        started(&state.pool, id).await.unwrap();
+
+        let after = restarted(&state);
+        finish(resume_all(&bot, &after).await.unwrap()).await;
+        assert_eq!(count(&after.pool, "sounds").await, 1);
+        assert_eq!(count(&after.pool, "jobs").await, 0);
+        assert!(any_call_contains(
+            &fake,
+            "editMessageText",
+            "Already saved as sound #1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_resumed_job_that_already_asked_keep_or_discard_stays_quiet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fake, bot, state) = world(dir.path(), true).await;
+        let (_, task) = accept(&bot, &state, tg("a.wav", "ua", 42)).await;
+        task.await.unwrap();
+        // The same sound as an MP3: held, and the user is asked.
+        let (_, task) = accept(&bot, &state, tg("a.mp3", "ub", 42)).await;
+        task.await.unwrap();
+        let (question,): (i64,) = sqlx::query_as("SELECT message_id FROM pending_sounds")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        let voices = fake.calls_to("sendVoice").len();
+        // As if the bot died between asking and deleting the job's row.
+        let id = insert(&state.pool, &tg("a.mp3", "ub", 42))
+            .await
+            .unwrap()
+            .unwrap();
+        started(&state.pool, id).await.unwrap();
+        set_voice(&state.pool, id, MessageId(question as i32))
+            .await
+            .unwrap();
+
+        let after = restarted(&state);
+        finish(resume_all(&bot, &after).await.unwrap()).await;
+        assert_eq!(count(&after.pool, "jobs").await, 0);
+        assert_eq!(
+            count(&after.pool, "pending_sounds").await,
+            1,
+            "the question stands"
+        );
+        assert_eq!(count(&after.pool, "sounds").await, 1);
+        assert_eq!(
+            fake.calls_to("sendVoice").len(),
+            voices,
+            "nothing sent again"
+        );
+        let question = format!("\"message_id\":{question}");
+        assert!(
+            !any_call_contains(&fake, "deleteMessage", &question),
+            "the voice with the buttons is kept"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_restart_resumed_jobs_still_respect_the_per_user_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_telegram(&[]).await;
+        let bot = bot_for(&fake);
+        let state = state_in(&dir.path().join("data"), "50").await;
+        // One more than a normal user may have (say ADMIN_ID changed).
+        for i in 0..=MAX_JOBS_PER_USER {
+            insert(&state.pool, &tg(&format!("f{i}"), &format!("u{i}"), 7))
+                .await
+                .unwrap();
+        }
+        let after = restarted(&state);
+        // Keep the resumed jobs waiting in the queue.
+        let held = after.queue.semaphore().acquire_many(2).await.unwrap();
+        let resumed = resume_all(&bot, &after).await.unwrap();
+        assert_eq!(
+            (resumed.resumed, resumed.gave_up, resumed.over_limit),
+            (MAX_JOBS_PER_USER, 0, 1)
+        );
+        assert!(
+            after
+                .queue
+                .try_reserve(UserId(7), MAX_JOBS_PER_USER)
+                .is_none(),
+            "a new file from the same user is still refused"
+        );
+        assert!(
+            after
+                .queue
+                .try_reserve(UserId(8), MAX_JOBS_PER_USER)
+                .is_some()
+        );
+        let left: Vec<(String,)> = sqlx::query_as("SELECT source_unique_id FROM jobs ORDER BY id")
+            .fetch_all(&after.pool)
+            .await
+            .unwrap();
+        let left: Vec<_> = left.into_iter().map(|(u,)| u).collect();
+        assert_eq!(left, ["u0", "u1", "u2"], "the oldest are kept");
+        drop(held);
+        finish(resumed).await;
+        assert!(any_call_contains(
+            &fake,
+            "sendMessage",
+            "more than 3 files queued"
+        ));
+        assert_eq!(count(&after.pool, "jobs").await, 0);
     }
 }

@@ -17,7 +17,7 @@ use teloxide::{
     types::{ChatId, LinkPreviewOptions, MessageId, ReplyParameters},
 };
 
-use crate::TgBot;
+use crate::{TgBot, persist};
 
 /// Newest message id the user sent, per chat. Shared by all handlers.
 ///
@@ -71,6 +71,8 @@ pub struct Status {
     about: MessageId,
     current: MessageId,
     activity: ChatActivity,
+    /// The job row to update when the status moves (see persist.rs).
+    track: Option<(sqlx::SqlitePool, i64)>,
 }
 
 impl Status {
@@ -92,7 +94,48 @@ impl Status {
             about,
             current: msg.id,
             activity,
+            track: None,
         })
+    }
+
+    /// Take over the status message a previous run left (`existing`) and show
+    /// `text` on it. If there is none, or it can't be edited any more (deleted,
+    /// or too old), post a new one instead.
+    pub async fn resume(
+        bot: TgBot,
+        chat: ChatId,
+        about: MessageId,
+        existing: Option<MessageId>,
+        activity: ChatActivity,
+        text: &str,
+    ) -> Result<Self, RequestError> {
+        if let Some(id) = existing {
+            let edited = bot
+                .edit_message_text(chat, id, text)
+                .link_preview_options(no_preview())
+                .await;
+            match edited {
+                Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => {
+                    return Ok(Status {
+                        bot,
+                        chat,
+                        about,
+                        current: id,
+                        activity,
+                        track: None,
+                    });
+                }
+                Err(e) => log::info!("could not edit the old status ({e}), posting a new one"),
+            }
+        }
+        Self::post(bot, chat, about, activity, text).await
+    }
+
+    /// Keep job `id`'s row pointing at this status when it moves to a new
+    /// message, so a restart edits the right one.
+    pub fn track(mut self, pool: sqlx::SqlitePool, id: i64) -> Self {
+        self.track = Some((pool, id));
+        self
     }
 
     /// Show new text. Status updates are best-effort: errors are logged, not returned,
@@ -109,6 +152,11 @@ impl Status {
                 Ok(fresh) => {
                     let old = std::mem::replace(&mut self.current, fresh.id);
                     let _ = self.bot.delete_message(self.chat, old).await;
+                    if let Some((pool, id)) = &self.track
+                        && let Err(e) = persist::set_status(pool, *id, fresh.id).await
+                    {
+                        log::warn!("could not store the new status of job {id}: {e:#}");
+                    }
                 }
                 Err(e) => log::warn!("could not post status: {e}"),
             }
@@ -354,5 +402,101 @@ mod tests {
         assert!(is_buried(status, a.latest_user_message(chat)));
         a.user_wrote(chat, MessageId(10)); // out-of-order older message: stays buried
         assert!(is_buried(status, a.latest_user_message(chat)));
+    }
+
+    // ---- against a fake Telegram ----
+
+    use crate::fake_telegram::{bot_for, fake_telegram};
+
+    #[tokio::test]
+    async fn resuming_edits_the_old_status_in_place() {
+        let fake = fake_telegram(&[]).await;
+        let bot = bot_for(&fake);
+        let s = Status::resume(
+            bot,
+            ChatId(42),
+            MessageId(1),
+            Some(MessageId(55)),
+            ChatActivity::default(),
+            "again",
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.message_id(), MessageId(55));
+        let edits = fake.calls_to("editMessageText");
+        assert!(
+            edits.len() == 1 && edits[0].contains("\"message_id\":55"),
+            "{edits:?}"
+        );
+        assert!(fake.calls_to("sendMessage").is_empty());
+    }
+
+    #[tokio::test]
+    async fn resuming_posts_a_new_status_when_the_old_one_is_gone_or_unknown() {
+        // Deleted by the user, or too old to edit: Telegram refuses the edit.
+        let fake = fake_telegram(&["editMessageText"]).await;
+        let bot = bot_for(&fake);
+        let about = MessageId(1);
+        let s = Status::resume(
+            bot.clone(),
+            ChatId(42),
+            about,
+            Some(MessageId(55)),
+            ChatActivity::default(),
+            "x",
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.message_id(), MessageId(7), "the fake's new message");
+        // The run died before it posted a status at all.
+        let s = Status::resume(bot, ChatId(42), about, None, ChatActivity::default(), "x")
+            .await
+            .unwrap();
+        assert_eq!(s.message_id(), MessageId(7));
+        assert_eq!(fake.calls_to("sendMessage").len(), 2);
+        assert_eq!(
+            fake.calls_to("editMessageText").len(),
+            1,
+            "no edit without an id"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tracked_status_that_moves_updates_its_job() {
+        let fake = fake_telegram(&[]).await;
+        let bot = bot_for(&fake);
+        let pool = crate::db::connect_memory().await.unwrap();
+        sqlx::query(
+            "INSERT INTO jobs (id, chat_id, user_id, message_id, kind, file_id, source_unique_id,
+                               status_message_id)
+             VALUES (1, 42, 7, 1, 'telegram', 'f', 'u', 5)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let activity = ChatActivity::default();
+        let s = Status::resume(
+            bot,
+            ChatId(42),
+            MessageId(1),
+            Some(MessageId(5)),
+            activity.clone(),
+            "a",
+        )
+        .await
+        .unwrap();
+        let mut s = s.track(pool.clone(), 1);
+        // The user wrote since: the status moves to the bottom (a new message, id 7).
+        activity.user_wrote(ChatId(42), MessageId(6));
+        s.set("b").await;
+        assert_eq!(s.message_id(), MessageId(7));
+        let (stored,): (i64,) = sqlx::query_as("SELECT status_message_id FROM jobs WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored, 7,
+            "a restart edits the new message, not the deleted one"
+        );
     }
 }

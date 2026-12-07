@@ -286,6 +286,7 @@ pub async fn on_callback(bot: TgBot, q: CallbackQuery, state: AppState) -> Handl
                     voice_file_id: &p.voice_file_id,
                     voice_unique_id: &p.voice_unique_id,
                     fingerprint: fp.as_deref(),
+                    job: None,
                 },
             )
             .await;

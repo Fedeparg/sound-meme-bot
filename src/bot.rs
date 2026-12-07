@@ -16,8 +16,8 @@ use crate::{
     AppState, TgBot,
     commands::Command,
     db,
-    jobs::{self, Job, Source},
-    similar,
+    jobs::{self, Job, Source, Tracked},
+    persist, similar,
     status::{no_preview, reply_params},
     storage,
     text::{self, parse_labels},
@@ -247,7 +247,20 @@ async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
         .await?;
         return Ok(());
     };
-    jobs::spawn(bot, state, job, slot);
+    // Written down before it starts, so a restart doesn't lose it.
+    let Some(id) = persist::insert(&state.pool, &job).await? else {
+        let refused = Event::new(Kind::Refused, job.user.0 as i64).detail("already queued");
+        usage::record(&state.pool, refused, usage::now()).await;
+        bot.send_message(
+            job.chat,
+            "⏳ That one is already in the queue. I'll reply on it when it's done.",
+        )
+        .reply_parameters(reply_params(job.message))
+        .await?;
+        return Ok(());
+    };
+    // Dropping the handle doesn't stop the job (only tests wait on it).
+    drop(jobs::spawn(bot, state, job, slot, Tracked::new(id)));
     Ok(())
 }
 
