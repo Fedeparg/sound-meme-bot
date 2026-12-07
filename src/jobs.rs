@@ -9,9 +9,10 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -20,14 +21,14 @@ use teloxide::{
     prelude::*,
     types::{FileId, InputFile, MessageId},
 };
-use tokio::io::AsyncWriteExt;
+use tokio::{io::AsyncWriteExt, sync::watch, task::JoinHandle};
 
 use crate::{
     AppState, TgBot,
     config::Config,
     db::{self, NewSound},
     fingerprint::{self, Landmark},
-    health, media, offer, similar,
+    health, media, offer, persist, similar,
     status::{Status, reply_params},
     storage,
     text::{self, Labels},
@@ -46,6 +47,24 @@ impl std::fmt::Display for UserError {
     }
 }
 impl std::error::Error for UserError {}
+
+/// The bot is shutting down and this job had not started yet. Not a failure:
+/// its row stays in the database and the next start runs it (see persist.rs).
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted by shutdown")
+    }
+}
+impl std::error::Error for Interrupted {}
+
+/// How long a shutdown waits for running jobs, counted from the signal.
+/// Docker kills the container 10 s after the signal; this leaves room for the
+/// rest of the shutdown. A job still running then is simply run again on the
+/// next start, so the wait is a nicety, not what keeps jobs safe.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
 
 pub(crate) fn user_err(msg: impl Into<String>) -> anyhow::Error {
     UserError(msg.into()).into()
@@ -72,13 +91,17 @@ pub fn job_limit(cfg: &Config, user: UserId) -> usize {
     }
 }
 
-/// Shared queue state: the semaphore, a counter of waiting jobs, and how many
-/// jobs each user has in flight.
+/// Shared queue state: the semaphore, a counter of waiting jobs, how many
+/// jobs each user has in flight, and whether the bot is shutting down.
 #[derive(Clone)]
 pub struct Queue {
     permits: Arc<tokio::sync::Semaphore>,
     waiting: Arc<AtomicUsize>,
     per_user: Arc<Mutex<HashMap<UserId, usize>>>,
+    /// `true` once shutdown starts. A `watch` channel holds one value that
+    /// tasks can wait on: queued jobs wait for "a permit OR shutdown".
+    stop: Arc<watch::Sender<bool>>,
+    stopped_at: Arc<OnceLock<Instant>>,
 }
 
 impl Queue {
@@ -87,6 +110,52 @@ impl Queue {
             permits: Arc::new(tokio::sync::Semaphore::new(max_jobs)),
             waiting: Arc::new(AtomicUsize::new(0)),
             per_user: Arc::default(),
+            stop: Arc::new(watch::Sender::new(false)),
+            stopped_at: Arc::default(),
+        }
+    }
+
+    /// Stop starting jobs: queued ones give up their place (keeping their
+    /// database row), running ones carry on. Safe to call more than once;
+    /// the first call starts the [`drain`](Self::drain) clock.
+    ///
+    /// Not done by closing the semaphore: the fingerprint backfill shares it.
+    pub fn shut_down(&self) {
+        let _ = self.stopped_at.set(Instant::now());
+        self.stop.send_replace(true);
+    }
+
+    /// Resolves once [`shut_down`](Self::shut_down) has been called.
+    async fn stopping(&self) {
+        let mut rx = self.stop.subscribe();
+        // Only fails if the sender is gone, and `self` holds it.
+        let _ = rx.wait_for(|stopping| *stopping).await;
+    }
+
+    /// Resolves `grace` after the shutdown started (never, if it doesn't).
+    pub async fn grace_over(&self, grace: Duration) {
+        self.stopping().await;
+        // Set before the flag flips, so it's there once `stopping` resolves.
+        let since = self.stopped_at.get().copied().unwrap_or_else(Instant::now);
+        tokio::time::sleep_until((since + grace).into()).await;
+    }
+
+    /// Wait until no job is in flight, or until `grace` after the shutdown
+    /// started. Returns how many were still in flight.
+    ///
+    /// "In flight" is the per-user slots, not the semaphore: a job hands its
+    /// permit back before its last Telegram call, so free permits don't mean
+    /// the jobs are done.
+    pub async fn drain(&self, grace: Duration) -> usize {
+        let since = self.stopped_at.get().copied().unwrap_or_else(Instant::now);
+        let deadline = since + grace;
+        loop {
+            let left: usize = self.per_user.lock().unwrap().values().sum();
+            if left == 0 || Instant::now() >= deadline {
+                return left;
+            }
+            // Polling is fine here: it runs once, for a few seconds, at shutdown.
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -144,6 +213,7 @@ impl Drop for UserSlot {
 }
 
 /// Where the audio comes from.
+#[derive(Debug, PartialEq)]
 pub enum Source {
     /// A file the user sent to the bot.
     Telegram {
@@ -174,6 +244,7 @@ impl Source {
 }
 
 /// What the user sent us, already validated by the handler.
+#[derive(Debug, PartialEq)]
 pub struct Job {
     pub chat: ChatId,
     pub user: UserId,
@@ -187,28 +258,79 @@ pub struct Job {
     pub fallback_title: Option<String>,
 }
 
+/// The job's row in the `jobs` table, and what a previous run left behind.
+pub struct Tracked {
+    pub id: i64,
+    /// `Some` when the job is being run again after a restart.
+    pub resume: Option<Resume>,
+}
+
+impl Tracked {
+    /// A job that was just accepted.
+    pub fn new(id: i64) -> Self {
+        Tracked { id, resume: None }
+    }
+}
+
+/// Messages the interrupted run had posted.
+pub struct Resume {
+    /// Its status message: edited to say the job resumes.
+    pub status: Option<MessageId>,
+    /// A voice it sent but never saved: deleted, a new one is sent.
+    pub voice: Option<MessageId>,
+}
+
 /// Start processing in the background and return right away.
 /// `slot` is held for the whole job and released when the task ends.
-pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
+/// The job's row (`tracked`) is deleted when it ends, unless a shutdown
+/// interrupted it before it started.
+pub fn spawn(
+    bot: TgBot,
+    state: AppState,
+    job: Job,
+    slot: UserSlot,
+    tracked: Tracked,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let _slot = slot;
         let (chat, message) = (job.chat, job.message);
-        let mut status = match Status::post(
-            bot.clone(),
-            chat,
-            message,
-            state.activity.clone(),
-            "⏳ Got it…",
-        )
-        .await
-        {
-            Ok(s) => s,
-            Err(e) => return log::error!("could not post status: {e}"),
+        let activity = state.activity.clone();
+        let status = match &tracked.resume {
+            None => Status::post(bot.clone(), chat, message, activity, "⏳ Got it…").await,
+            Some(r) => {
+                let text = persist::RESUMING_TEXT;
+                Status::resume(bot.clone(), chat, message, r.status, activity, text).await
+            }
         };
+        let mut status = match status {
+            Ok(s) => s.track(state.pool.clone(), tracked.id),
+            Err(e) => {
+                log::error!("could not post status: {e}");
+                forget(&state, tracked.id).await;
+                return;
+            }
+        };
+        if let Err(e) = persist::set_status(&state.pool, tracked.id, status.message_id()).await {
+            log::warn!(
+                "could not store the status message of job {}: {e:#}",
+                tracked.id
+            );
+        }
 
         let started = std::time::Instant::now();
         let user = job.user.0 as i64;
-        let result = run(&bot, &state, &job, &mut status).await;
+        let result = run(&bot, &state, &job, &mut status, &tracked).await;
+        if let Err(e) = &result
+            && e.downcast_ref::<Interrupted>().is_some()
+        {
+            // Shutting down before it started: the row stays for the next run.
+            // The status is left as it is: editing every queued job's status
+            // would not fit in Docker's 10 s, and the next start edits it.
+            return;
+        }
+        // Done one way or another. A saved sound already deleted its row (in
+        // the save's transaction); this covers failures and "keep or discard".
+        forget(&state, tracked.id).await;
         if matches!(job.source, Source::YouTube(_)) {
             track_ytdlp(&state, &result).await;
         }
@@ -235,7 +357,13 @@ pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
                 status.set(&text).await;
             }
         }
-    });
+    })
+}
+
+async fn forget(state: &AppState, id: i64) {
+    if let Err(e) = persist::delete(&state.pool, id).await {
+        log::error!("could not delete job row {id}: {e:#}");
+    }
 }
 
 /// Watch YouTube imports for signs that yt-dlp is outdated: alert the owner
@@ -256,16 +384,48 @@ async fn track_ytdlp(state: &AppState, result: &Result<Option<i64>>) {
 
 /// Process one job. Returns the new sound's id, or `None` when the sound is
 /// waiting for its owner to say "keep" or "discard" (see offer.rs).
-async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> Result<Option<i64>> {
+async fn run(
+    bot: &TgBot,
+    state: &AppState,
+    job: &Job,
+    status: &mut Status,
+    tracked: &Tracked,
+) -> Result<Option<i64>> {
     let cfg = &state.cfg;
 
-    // 1. Wait for a free slot. `waiting` is only for the status message.
+    // 0. Back after a restart: tidy up what the interrupted run left.
+    if let Some(resume) = &tracked.resume {
+        // It got as far as asking "keep or discard?" and died before deleting
+        // its row: the question stands (and holds the voice), nothing to redo.
+        if similar::is_pending(&state.pool, &job.source_unique_id).await? {
+            let _ = bot.delete_message(job.chat, status.message_id()).await;
+            return Ok(None);
+        }
+        // A voice sent with "💾 Saving…" that was never saved: a new one comes.
+        if let Some(voice) = resume.voice {
+            let _ = bot.delete_message(job.chat, voice).await;
+        }
+    }
+
+    // 1. Wait for a free slot, or for a shutdown. `waiting` is only for the
+    //    status message. `biased` checks shutdown first, so a job never starts
+    //    once shutdown has begun.
     let ahead = state.queue.waiting.fetch_add(1, Ordering::SeqCst);
     if state.queue.permits.available_permits() == 0 {
         status.set(&queued_text(ahead)).await;
     }
-    let permit = state.queue.permits.acquire().await?; // released when dropped
+    let permit = tokio::select! {
+        biased;
+        _ = state.queue.stopping() => None,
+        p = state.queue.permits.acquire() => Some(p),
+    };
     state.queue.waiting.fetch_sub(1, Ordering::SeqCst);
+    let Some(permit) = permit else {
+        return Err(Interrupted.into());
+    };
+    let permit = permit?; // released when dropped
+    // Counted (and committed) before any work: a run that kills the bot counts.
+    persist::started(&state.pool, tracked.id).await?;
 
     // Someone may have saved the same file while we waited.
     if let Some(existing) = db::find_by_unique_id(&state.pool, &job.source_unique_id).await? {
@@ -372,6 +532,9 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
         .caption("💾 Saving…")
         .reply_parameters(reply_params(job.message))
         .await?;
+    if let Err(e) = persist::set_voice(&state.pool, tracked.id, sent.id).await {
+        log::warn!("could not store the voice of job {}: {e:#}", tracked.id);
+    }
     let voice = sent.voice().context("Telegram didn't return a voice")?;
 
     // Similar to something saved: park it and ask, instead of saving.
@@ -419,6 +582,7 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
             voice_file_id: &voice.file.id.0,
             voice_unique_id: &voice.file.unique_id.0,
             fingerprint: checked.fingerprint.as_deref(),
+            job: Some(tracked.id),
         },
     )
     .await;
@@ -485,6 +649,9 @@ pub(crate) struct ToSave<'a> {
     pub voice_unique_id: &'a str,
     /// `None` if it could not be computed; the backfill does it later.
     pub fingerprint: Option<&'a [Landmark]>,
+    /// The queued job this comes from (see persist.rs): its row is deleted
+    /// in the same transaction, so a crash can't leave a saved sound queued.
+    pub job: Option<i64>,
 }
 
 /// Returns the new sound id and the storage used before it was added.
@@ -531,6 +698,9 @@ pub(crate) async fn save(state: &AppState, s: &ToSave<'_>) -> Result<(i64, u64)>
         let id = db::insert(&mut *tx, &new).await?;
         if let Some(fp) = s.fingerprint {
             similar::store_fingerprint(&mut *tx, id, fp).await?;
+        }
+        if let Some(job) = s.job {
+            persist::delete(&mut *tx, job).await?;
         }
         tx.commit().await?;
         anyhow::Ok(id)
@@ -597,6 +767,16 @@ pub fn queued_text(waiting_ahead: usize) -> String {
     }
 }
 
+/// Empty the scratch folder. Called at startup: whatever an interrupted run
+/// left there is useless, because resumed jobs start over in a fresh folder.
+pub async fn clear_scratch(cfg: &Config) {
+    match tokio::fs::remove_dir_all(cfg.work_dir()).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => log::warn!("could not empty {}: {e}", cfg.work_dir().display()),
+    }
+}
+
 async fn download(bot: &TgBot, file_id: &FileId, dest: &Path) -> Result<()> {
     // Telegram refuses getFile for files over 20 MB. Usually the handler catches
     // that from the size, but Telegram doesn't always tell us the size.
@@ -634,7 +814,7 @@ pub fn default_labels(fallback: Option<&str>, source_title: Option<&str>) -> Lab
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -872,13 +1052,104 @@ mod tests {
         assert_eq!(q.in_flight(UserId(0)), 0);
     }
 
+    #[tokio::test]
+    async fn draining_an_idle_queue_returns_at_once() {
+        let q = Queue::new(2);
+        let t = Instant::now();
+        assert_eq!(q.drain(Duration::from_secs(10)).await, 0);
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn draining_waits_for_running_jobs_but_not_past_the_grace() {
+        let q = Queue::new(2);
+        let slot = q.try_reserve(UserId(1), MAX_JOBS_PER_USER).unwrap();
+        q.shut_down();
+        let t = Instant::now();
+        assert_eq!(
+            q.drain(Duration::from_millis(200)).await,
+            1,
+            "still running at the deadline"
+        );
+        assert!(t.elapsed() >= Duration::from_millis(150));
+        // The clock started at the first shut_down: calling it again (main
+        // does, after the signal handler did) doesn't buy more time.
+        q.shut_down();
+        let t = Instant::now();
+        assert_eq!(q.drain(Duration::from_millis(200)).await, 1);
+        assert!(t.elapsed() < Duration::from_millis(100));
+        // With time left, it returns as soon as the last job ends.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(slot);
+        });
+        let t = Instant::now();
+        assert_eq!(q.drain(Duration::from_secs(10)).await, 0);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn stopping_resolves_after_shut_down_even_if_called_before() {
+        let q = Queue::new(2);
+        let waiting = tokio::spawn({
+            let q = q.clone();
+            async move { q.stopping().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        q.shut_down();
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        // And a late waiter doesn't miss it.
+        tokio::time::timeout(Duration::from_secs(1), q.stopping())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_grace_period_runs_from_the_first_shut_down() {
+        let q = Queue::new(2);
+        let grace = Duration::from_millis(200);
+        let never = tokio::time::timeout(Duration::from_millis(300), q.grace_over(grace)).await;
+        assert!(never.is_err(), "no shutdown, no deadline");
+        let t = Instant::now();
+        q.shut_down();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        q.shut_down(); // doesn't restart the clock
+        tokio::time::timeout(Duration::from_secs(2), q.grace_over(grace))
+            .await
+            .unwrap();
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(190) && took < Duration::from_millis(290),
+            "{took:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_the_scratch_folder_removes_leftovers_and_tolerates_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().to_string_lossy().into_owned();
+        let cfg = Config::from_lookup(|k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
+        clear_scratch(&cfg).await; // no folder yet: fine
+        let stale = cfg.work_dir().join(".tmpX").join("deep");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("input"), b"half a file").unwrap();
+        std::fs::write(cfg.work_dir().join("loose"), b"x").unwrap();
+        clear_scratch(&cfg).await;
+        assert!(!cfg.work_dir().exists());
+        assert!(dir.path().exists(), "only the scratch folder goes");
+    }
+
     // ---- the whole pipeline, against a fake Telegram and the real ffmpeg ----
 
     use crate::fake_telegram::{bot_for, fake_telegram_with, state_in};
 
     /// Make a 3 s clip in the given container with ffmpeg's expression
     /// generator: a different pitch pattern for each `pattern`.
-    fn make_clip(path: &Path, pattern: &str) {
+    pub(crate) fn make_clip(path: &Path, pattern: &str) {
         // A note with two overtones, so there are enough spectral peaks to fingerprint.
         let expr = format!(
             "0.25*(sin(2*PI*({pattern})*t)+0.6*sin(4*PI*({pattern})*t)+0.4*sin(6*PI*({pattern})*t))"
@@ -896,7 +1167,7 @@ mod tests {
         );
     }
 
-    fn convert(from: &Path, to: &Path) {
+    pub(crate) fn convert(from: &Path, to: &Path) {
         let out = std::process::Command::new("ffmpeg")
             .args(["-nostdin", "-y", "-v", "error", "-i"])
             .arg(from)
@@ -1074,7 +1345,11 @@ mod tests {
                 )
                 .await
                 .unwrap();
-                run(&bot, &state, &job, &mut status).await
+                // As `spawn` does: a row before, gone after.
+                let id = persist::insert(&state.pool, &job).await.unwrap().unwrap();
+                let result = run(&bot, &state, &job, &mut status, &Tracked::new(id)).await;
+                persist::delete(&state.pool, id).await.unwrap();
+                result
             }
         };
         let sounds = || async {

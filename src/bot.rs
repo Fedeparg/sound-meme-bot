@@ -16,8 +16,8 @@ use crate::{
     AppState, TgBot,
     commands::Command,
     db,
-    jobs::{self, Job, Source},
-    similar,
+    jobs::{self, Job, Source, Tracked},
+    persist, similar,
     status::{no_preview, reply_params},
     storage,
     text::{self, parse_labels},
@@ -247,7 +247,20 @@ async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
         .await?;
         return Ok(());
     };
-    jobs::spawn(bot, state, job, slot);
+    // Written down before it starts, so a restart doesn't lose it.
+    let Some(id) = persist::insert(&state.pool, &job).await? else {
+        let refused = Event::new(Kind::Refused, job.user.0 as i64).detail("already queued");
+        usage::record(&state.pool, refused, usage::now()).await;
+        bot.send_message(
+            job.chat,
+            "⏳ That one is already in the queue. I'll reply on it when it's done.",
+        )
+        .reply_parameters(reply_params(job.message))
+        .await?;
+        return Ok(());
+    };
+    // Dropping the handle doesn't stop the job (only tests wait on it).
+    drop(jobs::spawn(bot, state, job, slot, Tracked::new(id)));
     Ok(())
 }
 
@@ -945,5 +958,67 @@ mod tests {
         assert_eq!(next_offset(0, 50, 50), "50");
         assert_eq!(next_offset(50, 3, 50), "");
         assert_eq!(next_offset(0, 0, 50), "");
+    }
+
+    // ---- enqueue, against a fake Telegram ----
+
+    use teloxide::types::MessageId;
+
+    use crate::fake_telegram::{bot_for, fake_telegram, restarted, state_in};
+
+    fn queued_job(unique: &str) -> Job {
+        Job {
+            chat: ChatId(42),
+            user: UserId(7),
+            message: MessageId(1),
+            source: Source::Telegram {
+                file_id: FileId("f".into()),
+                is_voice: false,
+                span: None,
+            },
+            source_unique_id: unique.into(),
+            labels: None,
+            fallback_title: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_already_in_the_queue_is_refused_and_frees_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_telegram(&[]).await;
+        let bot = bot_for(&fake);
+        let before = state_in(&dir.path().join("data"), "50").await;
+        // A killed run left this file queued; after the restart it is sent again.
+        persist::insert(&before.pool, &queued_job("same"))
+            .await
+            .unwrap();
+        let state = restarted(&before);
+        enqueue(bot, state.clone(), queued_job("same"))
+            .await
+            .unwrap();
+
+        let replies = fake.calls_to("sendMessage");
+        assert!(
+            replies.len() == 1 && replies[0].contains("already in the queue"),
+            "{replies:?}"
+        );
+        let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 1, "still queued once");
+        let (detail,): (String,) =
+            sqlx::query_as("SELECT detail FROM events WHERE kind = 'refused'")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(detail, "already queued");
+        let slots: Vec<_> = (0..jobs::MAX_JOBS_PER_USER)
+            .map(|_| state.queue.try_reserve(UserId(7), jobs::MAX_JOBS_PER_USER))
+            .collect();
+        assert!(
+            slots.iter().all(Option::is_some),
+            "the refused file gave its slot back"
+        );
     }
 }

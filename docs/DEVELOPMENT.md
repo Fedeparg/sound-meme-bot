@@ -40,7 +40,9 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
   something since that message was posted, the bot posts a new status at the
   bottom and deletes the old one, so the status is always the last message.
 - **Queue.** A semaphore lets `MAX_JOBS` jobs run at once; the rest wait and
-  see their place in line. Each user can have 3 jobs in flight.
+  see their place in line. Each user can have 3 jobs in flight. Every
+  accepted job is also written to SQLite, so a deploy or a crash doesn't lose
+  it: see [Surviving restarts](#surviving-restarts-srcpersistrs).
 - **Duplicates.** Telegram's `file_unique_id` identifies a file across
   uploads, so the same file is stored once. A save lock covers the duplicate
   check, the budget check and the insert, so two parallel jobs can't both save
@@ -74,7 +76,9 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
   - *Unclean restart:* a `.running` marker in `DATA_DIR` is removed only on a
     clean stop. Found at startup, it means the last run crashed, was killed or
     lost power. Compose sets `stop_signal: SIGINT`, the signal the bot handles,
-    so deploys and `docker stop` count as clean.
+    so deploys and `docker stop` count as clean. The shutdown is kept well
+    inside Docker's 10 s (see [Shutting down](#shutting-down)), so a deploy
+    never looks like a crash.
   - *yt-dlp looks broken:* the 3rd YouTube import in a row that fails with an
     error we don't recognise. Any successful import resets the count.
 - **Rate limits.** Requests to Telegram go through teloxide's `Throttle`
@@ -89,6 +93,7 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 | `src/bot.rs` | Telegram handlers + pure helpers (what's in a message, prechecks, paging) |
 | `src/commands.rs` | `/start /help /mine /rename /delete /storage /stats` |
 | `src/jobs.rs` | Background pipeline and queue |
+| `src/persist.rs` + `migrations/0004_jobs.sql` | The queue on disk: resume unfinished jobs after a restart |
 | `src/media.rs` | ffmpeg/ffprobe wrappers |
 | `src/youtube.rs` | YouTube message parsing + yt-dlp download |
 | `src/db.rs` + `migrations/` | SQLite (sqlx), search |
@@ -217,6 +222,106 @@ download: `cargo test -- --ignored`.
   stream copy (no re-encode, so Opus stays Opus; WAV and FLAC slices become
   FLAC) and lands within about 40 ms. Cutting before the input instead made
   Opus 0.3 s too long and an MP4 with video 4 s too long.
+
+## Surviving restarts (`src/persist.rs`)
+
+Every merge to `main` deploys, and every deploy restarts the container. The
+queue (`jobs::Queue`) lives in memory, so before this a file being downloaded
+or converted at that moment was simply lost: the user was left with a status
+message that never finished.
+
+Now each accepted job is also a row in the `jobs` table:
+
+```
+handler: duplicate? limit? ──▶ INSERT jobs row ──▶ spawn
+job:     wait for a slot ──▶ attempts += 1 ──▶ download … send voice (row: voice id)
+                                          ──▶ save: INSERT sound + DELETE job row, one transaction
+         failed / refused / "keep or discard?" asked ──▶ DELETE job row
+startup: clear tmp/ ──▶ for each row, oldest first: resume (or give up) ──▶ then take messages
+```
+
+The row has what is needed to do the job again: chat, user, the user's
+message, the source (Telegram `file_id` + optional slice, or YouTube video and
+times), caption labels, the fallback title, and the ids of the status message
+and of any voice already sent.
+
+### Start over, or resume from the last step?
+
+A job is **run again from the start**. Checkpointing ("downloaded, now
+converting") would mean keeping the download outside the scratch folder,
+knowing whether it was complete, and cleaning it up when the job is dropped:
+real complexity, and three new ways to leave files behind. What it would save:
+
+- the media step (ffprobe + one ffmpeg run + fingerprint) takes 25-150 ms per
+  clip ([PERFORMANCE.md](PERFORMANCE.md), measured in Docker on a Mac; the NAS
+  is slower, not measured);
+- a Telegram download is at most 20 MB (the Bot API's limit). A 20 s voice
+  note is roughly 50-80 KB (Opus at 16-32 kbit/s, calculated). Only a large
+  video file costs real time again: 20 MB at 50 Mbit/s is about 3 s (the NAS's
+  link speed is not measured);
+- a YouTube clip is at most `MAX_CLIP_SECONDS` of audio, cut by yt-dlp. Its
+  wall time on the NAS has not been measured.
+
+So redoing a job costs seconds at worst, and only when a restart lands on it.
+The one step where "halfway" would matter, the save, is a single transaction
+that inserts the sound **and** deletes the job row: a job is either saved or
+still queued, never both.
+
+### Safety rails
+
+- **Never saved twice.** `jobs.source_unique_id` is `UNIQUE`: the same file
+  sent twice while queued gets "already in the queue" (this also covers
+  Telegram delivering a message again after a crash). The save still checks for
+  an existing sound under the save lock. A resumed job whose sound is already
+  waiting for "Keep mine / Discard" stops quietly: the question stands.
+- **No endless loops.** `attempts` counts how often the job got a processing
+  slot, committed before the download. After `MAX_ATTEMPTS` (3) the next start
+  gives up: the row is deleted, the user is told, the owner gets an alert
+  (that file may be what crashes the bot). Waiting in the queue doesn't count,
+  so a deploy while the admin has 200 files queued costs them nothing. A job
+  that *fails* (too long, not audio, storage full) is finished: the user saw
+  the reason, and it is not retried.
+- **Limits.** Resumed jobs take their users' slots (`job_limit`) before the bot
+  takes new messages. Anything over the limit (say `ADMIN_ID` changed) is
+  dropped, newest first, with a message.
+- **Leftovers.** `DATA_DIR/tmp/` is emptied at startup: a resumed job starts in
+  a fresh scratch folder and never needs the old files. A voice the old run
+  sent with "💾 Saving…" but never saved is deleted (its id is in the row).
+- **Unreadable rows** (only possible by editing the database by hand) are
+  logged and deleted instead of stopping the bot.
+- The status message is edited to "🔄 The bot restarted. Picking your file up
+  again…" (or a new one is posted if it was deleted). When a status moves to
+  the bottom of the chat, the row follows it.
+
+### Shutting down
+
+Compose stops the container with `SIGINT` and Docker kills it 10 s later. On
+the signal:
+
+1. queued jobs stop waiting at once and keep their rows (no status edits: 200
+   queued files through the ~1 message/s/chat throttle wouldn't fit in 10 s,
+   and the next start edits them anyway);
+2. jobs already running get up to `SHUTDOWN_GRACE` (6 s from the signal) to
+   finish;
+3. then the bot exits cleanly. A job still running is cut off and simply runs
+   again on the next start.
+
+teloxide also finishes the updates it already received before `dispatch()`
+returns, and a handler's reply can be stuck behind the throttle. So the bot
+stops waiting for those at the same deadline.
+
+The wait is a nicety, not what keeps jobs safe: the database is. It saves
+redoing a job that was nearly done, and it closes the one gap a hard kill
+leaves (the "💾 Saving…" voice) for normal deploys. 6 s leaves room for the
+rest of the shutdown, so the `.running` marker is always removed and a deploy
+is never reported as a crash.
+
+Known limits: a job that panics (a bug) keeps its row until the next start,
+which retries it (and gives up after 3). The retry cap can't tell which job
+killed the bot: a job running next to the culprit (`MAX_JOBS` is 2) loses an
+attempt each time too, and can be given up alongside it. Telegram doesn't say whether a voice
+upload cut off mid-request arrived, so a hard kill exactly then can leave one
+stray voice.
 
 ## Similar sounds (acoustic fingerprints)
 

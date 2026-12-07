@@ -207,3 +207,18 @@ pub async fn state_in(dir: &Path, limit_mb: &str) -> AppState {
         ytdlp_streak: Default::default(),
     }
 }
+
+/// The same bot after a restart: same database and files, but everything
+/// that lived only in memory (the queue, slots, locks, chat activity) is new.
+/// A real kill leaves exactly that behind.
+pub fn restarted(before: &AppState) -> AppState {
+    AppState {
+        pool: before.pool.clone(),
+        queue: Queue::new(2),
+        cfg: before.cfg.clone(),
+        activity: Default::default(),
+        save_lock: Default::default(),
+        popular: Default::default(),
+        ytdlp_streak: Default::default(),
+    }
+}

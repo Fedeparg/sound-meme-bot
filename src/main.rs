@@ -9,6 +9,7 @@ mod health;
 mod jobs;
 mod media;
 mod offer;
+mod persist;
 mod similar;
 mod status;
 mod storage;
@@ -67,8 +68,9 @@ async fn main() -> anyhow::Result<()> {
     // tell the owner. Then mark this run as running.
     let unclean = health::mark_running(&cfg.data_dir)
         .with_context(|| format!("can't write to {}", cfg.data_dir.display()))?;
-    // Leftovers from a crash mid-job are useless: start with an empty scratch dir.
-    let _ = tokio::fs::remove_dir_all(cfg.work_dir()).await;
+    // Leftovers from a crash mid-job are useless (unfinished jobs start over):
+    // start with an empty scratch dir.
+    jobs::clear_scratch(&cfg).await;
     let pool = db::connect(&cfg.database_path()).await?;
 
     let state = AppState {
@@ -118,18 +120,55 @@ async fn main() -> anyhow::Result<()> {
                 .endpoint(bot::on_message),
         );
 
+    // Jobs a previous run didn't finish (a deploy, a crash) go first: before
+    // new messages, so they keep their users' slots, and before the backfill,
+    // which waits for the same processing slots.
+    let resumed = persist::resume_all(&bot, &state).await?;
+    if resumed.resumed + resumed.gave_up + resumed.over_limit > 0 {
+        log::info!(
+            "unfinished jobs: {} resumed, {} given up, {} over the limit",
+            resumed.resumed,
+            resumed.gave_up,
+            resumed.over_limit
+        );
+    }
+
     // Fingerprint old sounds and clean up unanswered questions, in the background.
     offer::spawn_background(bot.clone(), state.clone());
 
-    Dispatcher::builder(bot, handler)
+    // On SIGINT, stop starting queued jobs right away (they stay in the
+    // database for the next start) and start the shutdown clock. teloxide
+    // listens for the same signal to stop the dispatcher.
+    let queue = state.queue.clone();
+    let on_signal = queue.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_signal.shut_down();
+        }
+    });
+
+    let mut dispatcher = Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])
         .default_handler(|_| async {}) // ignore updates we don't handle
         .error_handler(LoggingErrorHandler::with_custom_text("handler error"))
         .enable_ctrlc_handler()
-        .build()
-        .dispatch()
-        .await;
+        .build();
+    // On a stop, teloxide finishes the updates it already received first. A
+    // reply stuck behind the throttle (after someone dropped 200 files) could
+    // hold that past Docker's kill, so stop waiting at the jobs' deadline.
+    tokio::select! {
+        () = dispatcher.dispatch() => {}
+        () = queue.grace_over(jobs::SHUTDOWN_GRACE) => {
+            log::warn!("handlers still busy at the shutdown deadline; stopping anyway");
+        }
+    }
     // Only reached on a clean stop (SIGINT: compose sets stop_signal to it).
+    // Give running jobs a few seconds to finish; the rest resume next start.
+    queue.shut_down();
+    let left = queue.drain(jobs::SHUTDOWN_GRACE).await;
+    if left > 0 {
+        log::info!("{left} job(s) still running; they start over on the next run");
+    }
     health::mark_stopped(&data_dir);
     log::info!("stopped cleanly");
     Ok(())
