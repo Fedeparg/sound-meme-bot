@@ -6,3 +6,4 @@ data
 *.md
 assets
 docs
+.claude
