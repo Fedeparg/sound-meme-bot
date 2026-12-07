@@ -9,7 +9,9 @@ shows the essentials too. If you run your own copy, use its username instead.
 - [Manage your sounds](#manage-your-sounds)
 - [Keep only part of an upload](#keep-only-part-of-an-upload)
 - [Add a sound from YouTube](#add-a-sound-from-youtube)
+- [Add many sounds at once](#add-many-sounds-at-once)
 - [Limits and duplicates](#limits-and-duplicates)
+- [Usage numbers](#usage-numbers)
 - [A note for whoever runs the bot](#a-note-for-whoever-runs-the-bot)
 
 ## Add a sound
@@ -42,7 +44,8 @@ Tap a result and it's sent as a voice message, as if you'd recorded it.
 - Every word must match, in the title or the tags, in any order.
 - Case and accents don't matter: `cancion` finds `Canción`.
 - Newest sounds come first. Scroll the results to load more (50 at a time).
-- An empty query shows the newest sounds.
+- **With nothing typed**, you get the 10 sounds you sent most recently, then
+  the most sent sounds overall, then everything else, newest first.
 
 ## Manage your sounds
 
@@ -52,11 +55,25 @@ Tap a result and it's sent as a voice message, as if you'd recorded it.
 | `/rename 12 new title #tags` | Renames sound 12 |
 | `/delete 12` | Deletes sound 12 |
 | `/storage` | Shows how much of the storage budget is used |
+| `/stats` | Usage numbers (admin only, see [below](#usage-numbers)) |
 | `/help` | Shows the how-to |
 
 The library is shared: anyone can add sounds and everyone can use them. You
 can rename or delete **only your own** sounds. Whoever runs the bot can set an
 admin (`ADMIN_ID`) who can manage all of them.
+
+## Add many sounds at once
+
+Name the files like captions, with the title then `#tags`, for example
+`vine boom #boom #classic.mp3`. Then select them all in Telegram Desktop and
+drop them into the chat with no caption. Each file's name becomes its title
+and tags, with underscores read as spaces, so `vine_boom_#boom.mp3` works too.
+An audio file's own title tag (ID3) is used instead of the file name when it
+has one.
+
+Most people can have 3 files processing at a time. The admin can queue up to
+200, so a whole folder just waits its turn. The bot paces its messages to
+Telegram's rate limits, so a big batch takes a while but nothing is lost.
 
 ## Keep only part of an upload
 
@@ -125,11 +142,23 @@ youtu.be/ID?t=83                          → uses the link's own timestamp
 - **File size:** Telegram lets bots download files up to 20 MB.
 - **Queue:** a couple of files are processed at once and the rest wait their
   turn, with a live status message. Each person can have 3 files processing at
-  a time.
+  a time (the admin, 200).
 - **Storage budget:** the bot refuses new sounds once its storage is full.
 - **Duplicates:** the same file is saved once; sending it again points you to
   the existing sound. Different slices of one voice note are different sounds,
   and the same YouTube video with the same start and end is one sound.
+
+## Usage numbers
+
+`/stats` (admin only) shows:
+- the library size and how many people added to it;
+- sounds added and sent today, this week and in total;
+- how many people sent sounds this week, and this week's top 5;
+- average and slowest processing times, failures and their most common
+  reasons, and files turned away (duplicates, queue limit).
+
+Sends are counted only with BotFather's `/setinlinefeedback` turned on
+([botfather.md](botfather.md#6-setinlinefeedback)).
 
 ## A note for whoever runs the bot
 

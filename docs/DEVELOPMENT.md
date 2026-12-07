@@ -45,6 +45,19 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 - **Search.** Titles and tags are stored lowercased and without accents in a
   `search_text` column. A query matches when every word appears in it
   (`LIKE`, with `%` and `_` escaped), newest first, 50 per page.
+- **Usage events.** The `events` table gets one row per sound sent from
+  inline mode (Telegram's `chosen_inline_result`, which needs
+  `/setinlinefeedback`), sound added (with processing time and source), failure
+  (with the reason) and refusal (duplicate, queue limit). An empty inline query
+  ranks your 10 latest sends first, then sends by everyone, then newest, and is
+  answered with `is_personal`. `/stats` summarizes the table for the admin.
+  Recording never fails a request: errors are only logged.
+- **Logs.** Every event is also logged at `info` (`event sent user=… sound=…`),
+  next to job errors and warnings. On the NAS: `docker logs sound-meme-bot-sound-meme-bot-1`.
+  Set `RUST_LOG=debug` for more.
+- **Rate limits.** Requests to Telegram go through teloxide's `Throttle`
+  adaptor, which paces messages to about one per second per chat and waits and
+  retries when Telegram answers "too many requests".
 
 ## Code map
 
@@ -52,7 +65,7 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 |---|---|
 | `src/main.rs` | Startup, shared state, routing |
 | `src/bot.rs` | Telegram handlers + pure helpers (what's in a message, prechecks, paging) |
-| `src/commands.rs` | `/start /help /mine /rename /delete /storage` |
+| `src/commands.rs` | `/start /help /mine /rename /delete /storage /stats` |
 | `src/jobs.rs` | Background pipeline and queue |
 | `src/media.rs` | ffmpeg/ffprobe wrappers |
 | `src/youtube.rs` | YouTube message parsing + yt-dlp download |
@@ -60,6 +73,7 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 | `src/text.rs` | Caption parsing, accent-insensitive search text |
 | `src/storage.rs` | Storage budget + NAS-bot warning |
 | `src/status.rs` | Live status messages |
+| `src/usage.rs` + `migrations/0002_events.sql` | Usage events, inline suggestions, `/stats` |
 | `src/config.rs` | Settings from env vars |
 
 ## Run it locally
