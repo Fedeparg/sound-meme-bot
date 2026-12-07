@@ -21,14 +21,54 @@ RUN mkdir -p /out/data
 # ---- ffmpeg: prebuilt static binaries, no compiling, no extra libraries ----
 FROM mwader/static-ffmpeg:8.0 AS ffmpeg
 
+# ---- yt-dlp + a tiny JavaScript runtime, verified and pinned ----
+# YouTube makes yt-dlp solve JavaScript challenges, so it needs an external JS
+# runtime. Deno (yt-dlp's default) is ~130 MB; QuickJS-NG is a single ~2.5 MB
+# static binary that yt-dlp supports, so we use that.
+#
+# yt-dlp breaks whenever YouTube changes: bump YTDLP_VERSION often (see README).
+FROM debian:trixie-slim AS ytdlp
+ARG TARGETARCH
+ARG YTDLP_VERSION=2026.12.06
+ARG QJS_VERSION=v0.18.0
+# SHA-256 of the QuickJS-NG binaries (GitHub shows them next to each release asset).
+ARG QJS_SHA256_AMD64=85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d
+ARG QJS_SHA256_ARM64=2c005c7171424a598d31c53c8dc4a0ae2e4958eb6fbb37908c885a307c78187c
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /dl
+RUN set -eux; \
+    case "$TARGETARCH" in \
+      amd64) YT=yt-dlp_linux;         QJS=qjs-linux-x86_64;  QJS_SHA="$QJS_SHA256_AMD64" ;; \
+      arm64) YT=yt-dlp_linux_aarch64; QJS=qjs-linux-aarch64; QJS_SHA="$QJS_SHA256_ARM64" ;; \
+      *) echo "unsupported architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    base="https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}"; \
+    curl -fsSLO "$base/$YT"; \
+    curl -fsSLO "$base/SHA2-256SUMS"; \
+    # Check the binary against the release's checksum list (only that one line).
+    grep " $YT\$" SHA2-256SUMS | sha256sum -c -; \
+    curl -fsSL -o qjs "https://github.com/quickjs-ng/quickjs/releases/download/${QJS_VERSION}/$QJS"; \
+    echo "$QJS_SHA  qjs" | sha256sum -c -; \
+    mkdir -p /out/usr/local/bin /out/etc; \
+    install -m 0755 "$YT" /out/usr/local/bin/yt-dlp; \
+    install -m 0755 qjs /out/usr/local/bin/qjs; \
+    # yt-dlp reads /etc/yt-dlp.conf: use QuickJS instead of the default (Deno).
+    echo "--js-runtimes quickjs" > /out/etc/yt-dlp.conf
+
 # ---- Runtime: distroless = just glibc + CA certs, no shell or package manager ----
 FROM gcr.io/distroless/cc-debian13
 COPY --from=ffmpeg /ffmpeg /ffprobe /usr/local/bin/
+COPY --from=ytdlp /out/ /
 COPY --from=build /app/target/release/sound-meme-bot /usr/local/bin/sound-meme-bot
 # A fresh named volume copies this ownership, so the non-root user can write it.
 COPY --from=build --chown=65532:65532 /out/data /data
 
+# yt-dlp's cache (solved YouTube player scripts) goes on the volume: the user has
+# no home directory. The standalone yt-dlp unpacks itself into /tmp on each run.
 ENV DATA_DIR=/data \
+    XDG_CACHE_HOME=/data/.cache \
     RUST_LOG=info
 VOLUME /data
 # Unprivileged by default; compose.yaml overrides this with Unraid's nobody:users.

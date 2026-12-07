@@ -6,7 +6,41 @@ A Telegram bot for sound memes, written in Rust for fun and learning.
 - **Use a sound:** in any chat, type `@yourbot bruh` and tap a result. It's sent as a voice message.
 - **One shared library.** Anyone can add sounds. You can rename or delete only your own (`/mine`, `/rename 12 new title #tags`, `/delete 12`). An optional admin can manage everything.
 
-Coming next: duplicate detection by acoustic fingerprint, and importing a clip from a YouTube link with start and end timestamps.
+- **Add a sound from YouTube:** send the link with a start time (see below).
+
+Coming next: duplicate detection by acoustic fingerprint.
+
+## Add a sound from YouTube
+
+Send the bot a private message with the link, a start time, and optionally an end time, title and `#tags`:
+
+```
+🎬 youtu.be/ID 1:23                          → 20 s from 1:23
+   youtu.be/ID 1:23 1:30 bruh moment #bruh   → just 1:23–1:30
+   youtu.be/ID?t=83                          → uses the link's own timestamp
+```
+
+- **Times** can be `83`, `1:23` or `1:02:03`, with optional decimals (`1:23.5`). After a colon, seconds and minutes take two digits and stay below 60, so `1:5` is rejected instead of guessed. `1:23-1:30`, `1:23 - 1:30` and `1:23 to 1:30` all work.
+- **No end time:** the clip is `MAX_CLIP_SECONDS` long (20 s by default), or shorter if the video ends first.
+- **Start in the link:** `?t=83`, `?t=1m23s`, `&start=83` and `#t=83` work. A time typed after the link overrides the link's own `t=`.
+- **Links:** `youtu.be`, `youtube.com/watch`, `/shorts/`, `/embed/`, `/live/`, `m.` and `music.` hosts, with or without `https://`. Playlist parameters are ignored: it's always one video.
+- **Limit:** a span longer than `MAX_CLIP_SECONDS` is refused with a message that names the limit. The real length is checked again after downloading.
+- **Duplicates:** the same video, start and end is saved once (`yt-<id>-<start ms>-<end ms>`). Without a title, the video's own title is used.
+- When a link can't be used the bot replies with this same how-to, and it is in `/help`.
+
+How it works: the bot extracts the 11-character video ID, validates it, and builds `https://www.youtube.com/watch?v=<id>` itself. **No text from the message ever reaches yt-dlp** except that ID and the numeric times. yt-dlp downloads only the requested section (`--download-sections`, with `--force-keyframes-at-cuts` so the cut is accurate), then the usual pipeline runs: probe, keep the original, convert to a voice message.
+
+**Copyright.** Anyone who can message the bot can make it fetch audio from YouTube, so the **operator is responsible** for what the bot stores and shares. Clips are capped at a few seconds, which suits memes, but that isn't a licence. YouTube's terms also restrict downloading. Keep the bot for people you trust, use `/delete` (or `ADMIN_ID`) to remove anything that shouldn't be there, and don't expose it to the public if that worries you.
+
+### Keeping yt-dlp up to date
+
+YouTube changes often and yt-dlp releases fixes within days, so **an old yt-dlp stops working**. The bot then replies with the generic error and logs `yt-dlp failed: ...`. To bump it:
+
+1. Find the latest tag on <https://github.com/yt-dlp/yt-dlp/releases> (for example `2026.12.06`).
+2. Change `ARG YTDLP_VERSION=` in the `Dockerfile` and rebuild (`docker compose build --pull`, or merge and let CI publish). The build downloads that release's `SHA2-256SUMS` and refuses a binary that doesn't match.
+3. Check it: `docker run --rm --entrypoint /usr/local/bin/yt-dlp <image> --version`.
+
+Running without Docker: install yt-dlp yourself (`brew install yt-dlp`, `pipx install yt-dlp`), keep it current (`brew upgrade yt-dlp`) and install a JavaScript runtime that yt-dlp supports (Deno, Node 22+, QuickJS or Bun; see the [yt-dlp EJS page](https://github.com/yt-dlp/yt-dlp/wiki/EJS)). Point `YTDLP_PATH` at the binary if it isn't on your `PATH`. To try the real download: `cargo test -- --ignored`.
 
 ## How it works
 
@@ -34,6 +68,7 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 | `src/commands.rs` | `/start /help /mine /rename /delete /storage` |
 | `src/jobs.rs` | Background pipeline and queue |
 | `src/media.rs` | ffmpeg/ffprobe wrappers |
+| `src/youtube.rs` | YouTube message parsing + yt-dlp download |
 | `src/db.rs` + `migrations/` | SQLite (sqlx), search |
 | `src/text.rs` | Caption parsing, accent-insensitive search text |
 | `src/storage.rs` | Storage budget + NAS-bot warning |
@@ -42,7 +77,7 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 
 ## Run it locally
 
-Needs Rust, `ffmpeg` and `ffprobe`.
+Needs Rust, `ffmpeg` and `ffprobe`. For YouTube imports also `yt-dlp` and a JS runtime (see above).
 
 1. Create the bot in @BotFather (see `docs/botfather.md`) and **enable inline mode** (`/setinline`).
 2. `cp .env.example .env`, then put the token in `TELOXIDE_TOKEN`. `.env` is git-ignored, so never commit it.
@@ -58,6 +93,8 @@ docker compose up -d --build
 `compose.yaml` limits the container to 2 CPUs and 512 MB of RAM, runs it as `99:100` (Unraid's `nobody:users`), and stores everything in `./data`. CI publishes `ghcr.io/fedeparg/sound-meme-bot:<sha>` (and `:latest`) for every commit on `main`; the NAS deploys it automatically (next section).
 
 The image is a multi-stage build. Dependencies are compiled in their own cached layer. ffmpeg comes as prebuilt static binaries (not compiled), and the runtime is distroless: no shell, just glibc and CA certificates.
+
+YouTube support adds two prebuilt binaries (about 41 MB in total): the official standalone `yt-dlp_linux` (`_aarch64` on arm64), checked against the release's `SHA2-256SUMS`, and a **QuickJS-NG** JavaScript engine (~2.5 MB). Since late 2025 yt-dlp must run JavaScript to get YouTube audio. Its default runtime, Deno, is about 130 MB; QuickJS-NG does the job in a single static file, selected by `/etc/yt-dlp.conf`. The standalone yt-dlp needs a writable `/tmp` (distroless has one) and nothing else; its cache goes to `/data/.cache`. Don't run the container with a read-only `/tmp`.
 
 ## Deploying and where the token lives
 
@@ -80,7 +117,8 @@ including the safety rules for a runner on a public repo: [docs/DEPLOY.md](docs/
 | `STORAGE_WARN_MB` | `800` | Notify once when crossed |
 | `NOTIFY_BOT_TOKEN`, `NOTIFY_CHAT_ID` | unset | Bot + chat used for the warning |
 | `ADMIN_ID` | unset | Telegram user ID that can rename/delete anything |
-| `MAX_CLIP_SECONDS` | `20` | Longest clip accepted (uploads and, later, YouTube) |
+| `MAX_CLIP_SECONDS` | `20` | Longest clip accepted (uploads and YouTube) |
+| `YTDLP_PATH` | `yt-dlp` | The yt-dlp program for YouTube imports |
 | `MAX_JOBS` | `2` | Parallel downloads/conversions; the rest queue |
 | `RUST_LOG` | `info` | Log level |
 
