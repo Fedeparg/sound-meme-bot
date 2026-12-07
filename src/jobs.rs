@@ -224,7 +224,7 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
         )));
     }
     let original = work.path().join("original.mka");
-    media::extract_original(&input, &original, &probe.audio_codec).await?;
+    media::extract_original(&input, &original, &probe.audio_codec, None).await?;
     let original_bytes = tokio::fs::metadata(&original).await?.len();
 
     // (Next feature: compute the acoustic fingerprint here and check for near-duplicates.)

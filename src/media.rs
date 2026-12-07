@@ -83,19 +83,54 @@ pub fn is_uncompressed(codec: &str) -> bool {
     codec.starts_with("pcm_")
 }
 
-/// Write the first audio stream of `input` to `output` (a `.mka` path).
-pub async fn extract_original(input: &Path, output: &Path, codec: &str) -> Result<()> {
-    let audio_codec = if is_uncompressed(codec) {
-        "flac"
+/// A slice of the input to keep: where to start and how long, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cut {
+    pub start_secs: f64,
+    pub length_secs: f64,
+}
+
+/// The `-c:a ...` arguments for the stored original: copy the audio untouched,
+/// except that uncompressed PCM becomes FLAC (lossless, about half the size).
+/// FLAC slices are re-encoded to FLAC too: its frames are ~90 ms long, too
+/// coarse for an exact copy cut.
+pub fn original_codec_args(codec: &str, sliced: bool) -> &'static [&'static str] {
+    if is_uncompressed(codec) || (sliced && codec == "flac") {
+        &["-c:a", "flac"]
     } else {
-        "copy"
-    };
-    run(Command::new("ffmpeg")
-        .args(["-nostdin", "-y", "-v", "error", "-threads", "1"])
+        &["-c:a", "copy"]
+    }
+}
+
+/// Write the first audio stream of `input` to `output` (a `.mka` path),
+/// optionally only the slice `cut`.
+pub async fn extract_original(
+    input: &Path,
+    output: &Path,
+    codec: &str,
+    cut: Option<Cut>,
+) -> Result<()> {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-y", "-v", "error", "-threads", "1"])
         .args(LOCAL_FILES_ONLY)
         .arg("-i")
-        .arg(input)
-        .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-c:a", audio_codec])
+        .arg(input);
+    if let Some(cut) = cut {
+        // These go AFTER `-i` (cutting the output) on purpose. Measured with
+        // 10 s files cut at 2.3 s for 3 s: with `-ss` before `-i`, stream copy
+        // seeks to the nearest page/keyframe, which made Opus 0.3 s too long
+        // and an MP4 with video 4 s too long. Cutting the output instead reads
+        // from the start (cheap: uploads are at most 20 MB) and drops packets
+        // exactly, so the result is within one packet (about 20-40 ms) of the
+        // request, still without re-encoding. Opus voice notes stay Opus.
+        cmd.arg("-ss")
+            .arg(format!("{:.3}", cut.start_secs))
+            .arg("-t")
+            .arg(format!("{:.3}", cut.length_secs));
+    }
+    run(cmd
+        .args(["-map", "0:a:0", "-vn", "-sn", "-dn"])
+        .args(original_codec_args(codec, cut.is_some()))
         .arg(output))
     .await?;
     Ok(())
@@ -403,7 +438,7 @@ mod tests {
         assert!((p.duration_secs - 3.0).abs() < 0.1);
 
         let original = dir.path().join("orig.mka");
-        extract_original(&wav, &original, &p.audio_codec)
+        extract_original(&wav, &original, &p.audio_codec, None)
             .await
             .unwrap();
         assert_eq!(probe(&original).await.unwrap().audio_codec, "flac");
@@ -428,7 +463,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ogg = make_input(dir.path(), "in.ogg", &["-c:a", "libopus", "-b:a", "32k"]).await;
         let original = dir.path().join("orig.mka");
-        extract_original(&ogg, &original, "opus").await.unwrap();
+        extract_original(&ogg, &original, "opus", None)
+            .await
+            .unwrap();
         assert_eq!(probe(&original).await.unwrap().audio_codec, "opus");
     }
 
@@ -441,7 +478,7 @@ mod tests {
         assert!(!is_uncompressed(&p.audio_codec));
 
         let original = dir.path().join("orig.mka");
-        extract_original(&mp3, &original, &p.audio_codec)
+        extract_original(&mp3, &original, &p.audio_codec, None)
             .await
             .unwrap();
         let o = probe(&original).await.unwrap();
@@ -459,7 +496,7 @@ mod tests {
         let p = probe(&flac).await.unwrap();
         assert_eq!(p.audio_codec, "flac");
         let original = dir.path().join("orig.mka");
-        extract_original(&flac, &original, &p.audio_codec)
+        extract_original(&flac, &original, &p.audio_codec, None)
             .await
             .unwrap();
         assert_eq!(probe(&original).await.unwrap().audio_codec, "flac");
@@ -488,7 +525,7 @@ mod tests {
 
         let p = probe(&mkv).await.unwrap();
         let original = dir.path().join("orig.mka");
-        extract_original(&mkv, &original, &p.audio_codec)
+        extract_original(&mkv, &original, &p.audio_codec, None)
             .await
             .unwrap();
         assert!(!has_video(&original).await);
@@ -527,7 +564,7 @@ mod tests {
         assert!((p.duration_secs - 0.1).abs() < 0.02, "{}", p.duration_secs);
 
         let original = dir.path().join("orig.mka");
-        extract_original(&wav, &original, &p.audio_codec)
+        extract_original(&wav, &original, &p.audio_codec, None)
             .await
             .unwrap();
         let voice = dir.path().join("voice.ogg");
@@ -556,7 +593,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wav = make_input(dir.path(), "st.wav", &["-ac", "2"]).await;
         let original = dir.path().join("orig.mka");
-        extract_original(&wav, &original, "pcm_s16le")
+        extract_original(&wav, &original, "pcm_s16le", None)
             .await
             .unwrap();
         assert_eq!(audio_prop(&original, "channels").await, "2");
@@ -602,7 +639,7 @@ mod tests {
 
         let p = probe(&two).await.unwrap();
         let original = dir.path().join("orig.mka");
-        extract_original(&two, &original, &p.audio_codec)
+        extract_original(&two, &original, &p.audio_codec, None)
             .await
             .unwrap();
         let count = run(Command::new("ffprobe")
@@ -629,7 +666,11 @@ mod tests {
         assert!(e.contains("no audio"), "{e}");
 
         let original = dir.path().join("orig.mka");
-        assert!(extract_original(&silent, &original, "opus").await.is_err());
+        assert!(
+            extract_original(&silent, &original, "opus", None)
+                .await
+                .is_err()
+        );
         let voice = dir.path().join("voice.ogg");
         assert!(to_voice(&silent, &voice).await.is_err());
     }
@@ -641,7 +682,7 @@ mod tests {
         std::fs::write(&junk, b"definitely not audio").unwrap();
         assert!(probe(&junk).await.is_err());
         assert!(
-            extract_original(&junk, &dir.path().join("o.mka"), "mp3")
+            extract_original(&junk, &dir.path().join("o.mka"), "mp3", None)
                 .await
                 .is_err()
         );
@@ -655,7 +696,7 @@ mod tests {
         std::fs::write(&empty, b"").unwrap();
         assert!(probe(&empty).await.is_err());
         assert!(
-            extract_original(&empty, &dir.path().join("o.mka"), "mp3")
+            extract_original(&empty, &dir.path().join("o.mka"), "mp3", None)
                 .await
                 .is_err()
         );
@@ -681,7 +722,7 @@ mod tests {
 
         let original = dir.path().join("orig.mka");
         assert!(
-            extract_original(&missing, &original, "pcm_s16le")
+            extract_original(&missing, &original, "pcm_s16le", None)
                 .await
                 .is_err()
         );
@@ -697,7 +738,7 @@ mod tests {
         let wav = make_input(dir.path(), "in.wav", &[]).await;
         let nowhere = dir.path().join("no/such/dir");
         assert!(
-            extract_original(&wav, &nowhere.join("o.mka"), "pcm_s16le")
+            extract_original(&wav, &nowhere.join("o.mka"), "pcm_s16le", None)
                 .await
                 .is_err()
         );
@@ -724,7 +765,9 @@ mod tests {
         std::fs::copy(&wav, &weird).unwrap();
         assert!(probe(&weird).await.is_ok());
         let out = dir.path().join("o ut;.mka");
-        extract_original(&weird, &out, "pcm_s16le").await.unwrap();
+        extract_original(&weird, &out, "pcm_s16le", None)
+            .await
+            .unwrap();
         assert!(out.exists());
     }
 
@@ -775,5 +818,169 @@ mod tests {
             started.elapsed() < Duration::from_secs(10),
             "should fail fast, not try the network"
         );
+    }
+
+    // ---- cutting a slice ----
+
+    /// A 10 s 440 Hz tone, encoded with the given extra ffmpeg arguments.
+    async fn tone_10s(dir: &Path, name: &str, encoder: &[&str]) -> PathBuf {
+        let path = dir.join(name);
+        run(Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=10"])
+            .args(encoder)
+            .arg(&path))
+        .await
+        .unwrap();
+        path
+    }
+
+    /// Cut `start`..`start + len` out of `input` and return the slice's probe.
+    async fn cut(input: &Path, start: f64, len: f64) -> Probe {
+        let p = probe(input).await.unwrap();
+        let out = input.with_extension("cut.mka");
+        let cut = Cut {
+            start_secs: start,
+            length_secs: len,
+        };
+        extract_original(input, &out, &p.audio_codec, Some(cut))
+            .await
+            .unwrap();
+        probe(&out).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn slices_are_accurate_for_every_common_audio_codec() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs = [
+            ("opus.ogg", vec!["-c:a", "libopus", "-b:a", "32k"]),
+            ("mp3.mp3", vec!["-c:a", "libmp3lame"]),
+            ("aac.m4a", vec!["-c:a", "aac"]),
+            ("pcm.wav", vec![]),
+            ("flac.flac", vec!["-c:a", "flac"]),
+            (
+                "vorbis.ogg",
+                vec!["-ac", "2", "-c:a", "vorbis", "-strict", "-2"],
+            ),
+        ];
+        for (name, enc) in inputs {
+            let input = tone_10s(dir.path(), name, &enc).await;
+            // A start that is not on a packet or page boundary, on purpose.
+            let got = cut(&input, 2.3, 3.0).await;
+            assert!(
+                (got.duration_secs - 3.0).abs() < 0.1,
+                "{name}: wanted 3.0 s, got {}",
+                got.duration_secs
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slices_keep_their_codec_except_wav_which_becomes_flac() {
+        let dir = tempfile::tempdir().unwrap();
+        let ogg = tone_10s(dir.path(), "v.ogg", &["-c:a", "libopus"]).await;
+        assert_eq!(
+            cut(&ogg, 1.0, 2.0).await.audio_codec,
+            "opus",
+            "copied: no generation loss"
+        );
+        let wav = tone_10s(dir.path(), "v.wav", &[]).await;
+        assert_eq!(cut(&wav, 1.0, 2.0).await.audio_codec, "flac");
+        let mp3 = tone_10s(dir.path(), "v.mp3", &["-c:a", "libmp3lame"]).await;
+        assert_eq!(
+            cut(&mp3, 1.0, 2.0).await.audio_codec,
+            "mp3",
+            "copied, not re-encoded"
+        );
+    }
+
+    #[tokio::test]
+    async fn slice_from_a_video_has_no_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("v.mp4");
+        run(Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=10"])
+            .args(["-f", "lavfi", "-i", "color=c=red:s=64x64:d=10"])
+            .args(["-c:a", "aac", "-c:v", "libx264", "-shortest"])
+            .arg(&mp4))
+        .await
+        .unwrap();
+        let out = dir.path().join("o.mka");
+        let cut = Cut {
+            start_secs: 4.0,
+            length_secs: 3.0,
+        };
+        extract_original(&mp4, &out, "aac", Some(cut))
+            .await
+            .unwrap();
+        assert!(!has_video(&out).await);
+        assert!((probe(&out).await.unwrap().duration_secs - 3.0).abs() < 0.1);
+    }
+
+    #[tokio::test]
+    async fn slice_end_past_the_media_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, enc) in [
+            ("a.ogg", vec!["-c:a", "libopus"]),
+            ("a.mp3", vec!["-c:a", "libmp3lame"]),
+            ("a.wav", vec![]),
+        ] {
+            let input = tone_10s(dir.path(), name, &enc).await;
+            // Asks for 3 s from 8.5 s of a 10 s file: only 1.5 s exist.
+            let got = cut(&input, 8.5, 3.0).await;
+            assert!(
+                (got.duration_secs - 1.5).abs() < 0.1,
+                "{name}: {}",
+                got.duration_secs
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn slice_from_zero_and_of_the_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ogg = tone_10s(dir.path(), "z.ogg", &["-c:a", "libopus"]).await;
+        assert!((cut(&ogg, 0.0, 2.0).await.duration_secs - 2.0).abs() < 0.1);
+        assert!((cut(&ogg, 0.0, 20.0).await.duration_secs - 10.0).abs() < 0.1);
+    }
+
+    #[tokio::test]
+    async fn slice_starting_past_the_end_is_an_error_or_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = tone_10s(dir.path(), "p.wav", &[]).await;
+        let out = dir.path().join("o.mka");
+        let cut = Cut {
+            start_secs: 30.0,
+            length_secs: 3.0,
+        };
+        // The job checks this before cutting; here we only make sure it can't
+        // produce a believable clip.
+        let r = extract_original(&wav, &out, "pcm_s16le", Some(cut)).await;
+        if r.is_ok() {
+            assert!(
+                probe(&out)
+                    .await
+                    .map(|p| p.duration_secs < 0.1)
+                    .unwrap_or(true)
+            );
+        }
+    }
+
+    #[test]
+    fn codec_arguments_for_whole_files() {
+        assert_eq!(original_codec_args("mp3", false), ["-c:a", "copy"]);
+        assert_eq!(original_codec_args("opus", false), ["-c:a", "copy"]);
+        assert_eq!(original_codec_args("flac", false), ["-c:a", "copy"]);
+        assert_eq!(original_codec_args("pcm_s16le", false), ["-c:a", "flac"]);
+    }
+
+    #[test]
+    fn codec_arguments_for_slices() {
+        assert_eq!(original_codec_args("mp3", true), ["-c:a", "copy"]);
+        assert_eq!(original_codec_args("opus", true), ["-c:a", "copy"]);
+        assert_eq!(original_codec_args("aac", true), ["-c:a", "copy"]);
+        assert_eq!(original_codec_args("pcm_s16le", true), ["-c:a", "flac"]);
+        assert_eq!(original_codec_args("flac", true), ["-c:a", "flac"]);
     }
 }
