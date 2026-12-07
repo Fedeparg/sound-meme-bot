@@ -2,6 +2,7 @@ mod bot;
 mod commands;
 mod config;
 mod db;
+mod fingerprint;
 mod health;
 mod jobs;
 mod media;
