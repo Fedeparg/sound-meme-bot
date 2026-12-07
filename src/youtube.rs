@@ -1822,7 +1822,7 @@ mod tests {
     fn upload_times_agree_with_youtube_times() {
         for t in ["5", "0:05", "1:02", "1:00:05.5", "42.5"] {
             let yt = ok(&format!("youtu.be/dQw4w9WgXcQ {t}")).clip;
-            let (span, _) = upload(&format!("{t}"));
+            let (span, _) = upload(t);
             assert_eq!(span, Some((yt.start_ms, yt.end_ms)), "{t}");
         }
     }
