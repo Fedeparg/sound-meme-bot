@@ -136,6 +136,17 @@ async fn main() -> anyhow::Result<()> {
     // Fingerprint old sounds and clean up unanswered questions, in the background.
     offer::spawn_background(bot.clone(), state.clone());
 
+    // On SIGINT, stop starting queued jobs right away (they stay in the
+    // database for the next start) and start the shutdown clock. teloxide
+    // listens for the same signal to stop the dispatcher.
+    let queue = state.queue.clone();
+    let on_signal = queue.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_signal.shut_down();
+        }
+    });
+
     Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])
         .default_handler(|_| async {}) // ignore updates we don't handle
@@ -145,6 +156,12 @@ async fn main() -> anyhow::Result<()> {
         .dispatch()
         .await;
     // Only reached on a clean stop (SIGINT: compose sets stop_signal to it).
+    // Give running jobs a few seconds to finish; the rest resume next start.
+    queue.shut_down();
+    let left = queue.drain(jobs::SHUTDOWN_GRACE).await;
+    if left > 0 {
+        log::info!("{left} job(s) still running; they start over on the next run");
+    }
     health::mark_stopped(&data_dir);
     log::info!("stopped cleanly");
     Ok(())

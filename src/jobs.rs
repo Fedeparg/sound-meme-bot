@@ -9,9 +9,10 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -20,7 +21,7 @@ use teloxide::{
     prelude::*,
     types::{FileId, InputFile, MessageId},
 };
-use tokio::{io::AsyncWriteExt, task::JoinHandle};
+use tokio::{io::AsyncWriteExt, sync::watch, task::JoinHandle};
 
 use crate::{
     AppState, TgBot,
@@ -47,6 +48,24 @@ impl std::fmt::Display for UserError {
 }
 impl std::error::Error for UserError {}
 
+/// The bot is shutting down and this job had not started yet. Not a failure:
+/// its row stays in the database and the next start runs it (see persist.rs).
+#[derive(Debug)]
+pub struct Interrupted;
+
+impl std::fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("interrupted by shutdown")
+    }
+}
+impl std::error::Error for Interrupted {}
+
+/// How long a shutdown waits for running jobs, counted from the signal.
+/// Docker kills the container 10 s after the signal; this leaves room for the
+/// rest of the shutdown. A job still running then is simply run again on the
+/// next start, so the wait is a nicety, not what keeps jobs safe.
+pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
+
 pub(crate) fn user_err(msg: impl Into<String>) -> anyhow::Error {
     UserError(msg.into()).into()
 }
@@ -72,13 +91,17 @@ pub fn job_limit(cfg: &Config, user: UserId) -> usize {
     }
 }
 
-/// Shared queue state: the semaphore, a counter of waiting jobs, and how many
-/// jobs each user has in flight.
+/// Shared queue state: the semaphore, a counter of waiting jobs, how many
+/// jobs each user has in flight, and whether the bot is shutting down.
 #[derive(Clone)]
 pub struct Queue {
     permits: Arc<tokio::sync::Semaphore>,
     waiting: Arc<AtomicUsize>,
     per_user: Arc<Mutex<HashMap<UserId, usize>>>,
+    /// `true` once shutdown starts. A `watch` channel holds one value that
+    /// tasks can wait on: queued jobs wait for "a permit OR shutdown".
+    stop: Arc<watch::Sender<bool>>,
+    stopped_at: Arc<OnceLock<Instant>>,
 }
 
 impl Queue {
@@ -87,6 +110,44 @@ impl Queue {
             permits: Arc::new(tokio::sync::Semaphore::new(max_jobs)),
             waiting: Arc::new(AtomicUsize::new(0)),
             per_user: Arc::default(),
+            stop: Arc::new(watch::Sender::new(false)),
+            stopped_at: Arc::default(),
+        }
+    }
+
+    /// Stop starting jobs: queued ones give up their place (keeping their
+    /// database row), running ones carry on. Safe to call more than once;
+    /// the first call starts the [`drain`](Self::drain) clock.
+    ///
+    /// Not done by closing the semaphore: the fingerprint backfill shares it.
+    pub fn shut_down(&self) {
+        let _ = self.stopped_at.set(Instant::now());
+        self.stop.send_replace(true);
+    }
+
+    /// Resolves once [`shut_down`](Self::shut_down) has been called.
+    async fn stopping(&self) {
+        let mut rx = self.stop.subscribe();
+        // Only fails if the sender is gone, and `self` holds it.
+        let _ = rx.wait_for(|stopping| *stopping).await;
+    }
+
+    /// Wait until no job is in flight, or until `grace` after the shutdown
+    /// started. Returns how many were still in flight.
+    ///
+    /// "In flight" is the per-user slots, not the semaphore: a job hands its
+    /// permit back before its last Telegram call, so free permits don't mean
+    /// the jobs are done.
+    pub async fn drain(&self, grace: Duration) -> usize {
+        let since = self.stopped_at.get().copied().unwrap_or_else(Instant::now);
+        let deadline = since + grace;
+        loop {
+            let left: usize = self.per_user.lock().unwrap().values().sum();
+            if left == 0 || Instant::now() >= deadline {
+                return left;
+            }
+            // Polling is fine here: it runs once, for a few seconds, at shutdown.
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -213,7 +274,8 @@ pub struct Resume {
 
 /// Start processing in the background and return right away.
 /// `slot` is held for the whole job and released when the task ends.
-/// The job's row (`tracked`) is deleted when it ends.
+/// The job's row (`tracked`) is deleted when it ends, unless a shutdown
+/// interrupted it before it started.
 pub fn spawn(
     bot: TgBot,
     state: AppState,
@@ -250,6 +312,14 @@ pub fn spawn(
         let started = std::time::Instant::now();
         let user = job.user.0 as i64;
         let result = run(&bot, &state, &job, &mut status, &tracked).await;
+        if let Err(e) = &result
+            && e.downcast_ref::<Interrupted>().is_some()
+        {
+            // Shutting down before it started: the row stays for the next run.
+            // The status is left as it is: editing every queued job's status
+            // would not fit in Docker's 10 s, and the next start edits it.
+            return;
+        }
         // Done one way or another. A saved sound already deleted its row (in
         // the save's transaction); this covers failures and "keep or discard".
         forget(&state, tracked.id).await;
@@ -329,13 +399,23 @@ async fn run(
         }
     }
 
-    // 1. Wait for a free slot. `waiting` is only for the status message.
+    // 1. Wait for a free slot, or for a shutdown. `waiting` is only for the
+    //    status message. `biased` checks shutdown first, so a job never starts
+    //    once shutdown has begun.
     let ahead = state.queue.waiting.fetch_add(1, Ordering::SeqCst);
     if state.queue.permits.available_permits() == 0 {
         status.set(&queued_text(ahead)).await;
     }
-    let permit = state.queue.permits.acquire().await?; // released when dropped
+    let permit = tokio::select! {
+        biased;
+        _ = state.queue.stopping() => None,
+        p = state.queue.permits.acquire() => Some(p),
+    };
     state.queue.waiting.fetch_sub(1, Ordering::SeqCst);
+    let Some(permit) = permit else {
+        return Err(Interrupted.into());
+    };
+    let permit = permit?; // released when dropped
     // Counted (and committed) before any work: a run that kills the bot counts.
     persist::started(&state.pool, tracked.id).await?;
 
@@ -962,6 +1042,62 @@ pub(crate) mod tests {
         // Slots are dropped inside each thread right away, so every reserve succeeds.
         assert!(handles.into_iter().all(|h| h.join().unwrap()));
         assert_eq!(q.in_flight(UserId(0)), 0);
+    }
+
+    #[tokio::test]
+    async fn draining_an_idle_queue_returns_at_once() {
+        let q = Queue::new(2);
+        let t = Instant::now();
+        assert_eq!(q.drain(Duration::from_secs(10)).await, 0);
+        assert!(t.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn draining_waits_for_running_jobs_but_not_past_the_grace() {
+        let q = Queue::new(2);
+        let slot = q.try_reserve(UserId(1), MAX_JOBS_PER_USER).unwrap();
+        q.shut_down();
+        let t = Instant::now();
+        assert_eq!(
+            q.drain(Duration::from_millis(200)).await,
+            1,
+            "still running at the deadline"
+        );
+        assert!(t.elapsed() >= Duration::from_millis(150));
+        // The clock started at the first shut_down: calling it again (main
+        // does, after the signal handler did) doesn't buy more time.
+        q.shut_down();
+        let t = Instant::now();
+        assert_eq!(q.drain(Duration::from_millis(200)).await, 1);
+        assert!(t.elapsed() < Duration::from_millis(100));
+        // With time left, it returns as soon as the last job ends.
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(slot);
+        });
+        let t = Instant::now();
+        assert_eq!(q.drain(Duration::from_secs(10)).await, 0);
+        assert!(t.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn stopping_resolves_after_shut_down_even_if_called_before() {
+        let q = Queue::new(2);
+        let waiting = tokio::spawn({
+            let q = q.clone();
+            async move { q.stopping().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished());
+        q.shut_down();
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        // And a late waiter doesn't miss it.
+        tokio::time::timeout(Duration::from_secs(1), q.stopping())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

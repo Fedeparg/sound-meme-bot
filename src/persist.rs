@@ -874,4 +874,86 @@ mod tests {
         ));
         assert_eq!(count(&after.pool, "jobs").await, 0);
     }
+
+    // ---- shutting down ----
+
+    #[tokio::test]
+    async fn a_queued_job_keeps_its_row_when_the_bot_shuts_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_telegram(&[]).await;
+        let bot = bot_for(&fake);
+        let state = state_in(&dir.path().join("data"), "50").await;
+        let held = state.queue.semaphore().acquire_many(2).await.unwrap();
+        let (id, task) = accept(&bot, &state, tg("a.wav", "ua", 7)).await;
+        until("the job to queue", || async {
+            any_call_contains(&fake, "editMessageText", "Waiting for a free slot")
+        })
+        .await;
+        state.queue.shut_down();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("it leaves the queue at once")
+            .unwrap();
+        assert_eq!(
+            row(&state.pool, id).await,
+            Some((0, Some(7), None)),
+            "kept, and waiting didn't cost an attempt"
+        );
+        assert_eq!(
+            state.queue.drain(Duration::ZERO).await,
+            0,
+            "its slot is back"
+        );
+        assert!(!any_call_contains(&fake, "editMessageText", "❌"));
+        assert!(!any_call_contains(&fake, "sendMessage", "❌"));
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn no_job_starts_once_shutdown_has_begun_even_with_free_slots() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_telegram(&[]).await;
+        let bot = bot_for(&fake);
+        let state = state_in(&dir.path().join("data"), "50").await;
+        state.queue.shut_down();
+        // Both "a free slot" and "shutting down" are ready at once: shutdown
+        // must win every time, not half the time.
+        let mut tasks = vec![];
+        for user in 0..20 {
+            let job = tg("a.wav", &format!("u{user}"), user);
+            tasks.push(accept(&bot, &state, job).await.1);
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        let (started,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM jobs WHERE attempts > 0")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(started, 0);
+        assert_eq!(
+            count(&state.pool, "jobs").await,
+            20,
+            "all kept for the next run"
+        );
+        assert!(fake.calls_to("getFile").is_empty(), "nothing downloaded");
+    }
+
+    #[tokio::test]
+    async fn a_job_already_running_at_shutdown_is_let_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_fake, bot, state) = world(dir.path(), false).await;
+        let lock = state.save_lock.clone().lock_owned().await;
+        let (id, task) = accept(&bot, &state, tg("a.wav", "ua", 7)).await;
+        until("the voice to be sent", || async {
+            matches!(row(&state.pool, id).await, Some((_, _, Some(_))))
+        })
+        .await;
+        state.queue.shut_down();
+        drop(lock);
+        assert_eq!(state.queue.drain(Duration::from_secs(10)).await, 0);
+        task.await.unwrap();
+        assert_eq!(count(&state.pool, "sounds").await, 1);
+        assert_eq!(count(&state.pool, "jobs").await, 0);
+    }
 }
