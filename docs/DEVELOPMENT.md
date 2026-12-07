@@ -306,6 +306,10 @@ the signal:
 3. then the bot exits cleanly. A job still running is cut off and simply runs
    again on the next start.
 
+teloxide also finishes the updates it already received before `dispatch()`
+returns, and a handler's reply can be stuck behind the throttle. So the bot
+stops waiting for those at the same deadline.
+
 The wait is a nicety, not what keeps jobs safe: the database is. It saves
 redoing a job that was nearly done, and it closes the one gap a hard kill
 leaves (the "💾 Saving…" voice) for normal deploys. 6 s leaves room for the

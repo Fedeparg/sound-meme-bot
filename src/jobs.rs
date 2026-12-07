@@ -132,6 +132,14 @@ impl Queue {
         let _ = rx.wait_for(|stopping| *stopping).await;
     }
 
+    /// Resolves `grace` after the shutdown started (never, if it doesn't).
+    pub async fn grace_over(&self, grace: Duration) {
+        self.stopping().await;
+        // Set before the flag flips, so it's there once `stopping` resolves.
+        let since = self.stopped_at.get().copied().unwrap_or_else(Instant::now);
+        tokio::time::sleep_until((since + grace).into()).await;
+    }
+
     /// Wait until no job is in flight, or until `grace` after the shutdown
     /// started. Returns how many were still in flight.
     ///
@@ -1098,6 +1106,26 @@ pub(crate) mod tests {
         tokio::time::timeout(Duration::from_secs(1), q.stopping())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_grace_period_runs_from_the_first_shut_down() {
+        let q = Queue::new(2);
+        let grace = Duration::from_millis(200);
+        let never = tokio::time::timeout(Duration::from_millis(300), q.grace_over(grace)).await;
+        assert!(never.is_err(), "no shutdown, no deadline");
+        let t = Instant::now();
+        q.shut_down();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        q.shut_down(); // doesn't restart the clock
+        tokio::time::timeout(Duration::from_secs(2), q.grace_over(grace))
+            .await
+            .unwrap();
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(190) && took < Duration::from_millis(290),
+            "{took:?}"
+        );
     }
 
     #[tokio::test]

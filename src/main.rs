@@ -147,14 +147,21 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
-    Dispatcher::builder(bot, handler)
+    let mut dispatcher = Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])
         .default_handler(|_| async {}) // ignore updates we don't handle
         .error_handler(LoggingErrorHandler::with_custom_text("handler error"))
         .enable_ctrlc_handler()
-        .build()
-        .dispatch()
-        .await;
+        .build();
+    // On a stop, teloxide finishes the updates it already received first. A
+    // reply stuck behind the throttle (after someone dropped 200 files) could
+    // hold that past Docker's kill, so stop waiting at the jobs' deadline.
+    tokio::select! {
+        () = dispatcher.dispatch() => {}
+        () = queue.grace_over(jobs::SHUTDOWN_GRACE) => {
+            log::warn!("handlers still busy at the shutdown deadline; stopping anyway");
+        }
+    }
     // Only reached on a clean stop (SIGINT: compose sets stop_signal to it).
     // Give running jobs a few seconds to finish; the rest resume next start.
     queue.shut_down();
