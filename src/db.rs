@@ -3,7 +3,7 @@
 //! Docker build simple. Migrations in `migrations/` are embedded into the
 //! binary by `sqlx::migrate!` and run on startup.
 
-use std::{path::Path, str::FromStr, time::Duration};
+use std::{path::Path, time::Duration};
 
 use anyhow::Result;
 use sqlx::{
@@ -59,6 +59,7 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
 /// connection would otherwise be its own separate empty database.
 #[cfg(test)]
 pub async fn connect_memory() -> Result<SqlitePool> {
+    use std::str::FromStr;
     let opts = SqliteConnectOptions::from_str("sqlite::memory:")?;
     let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?;
     sqlx::migrate!().run(&pool).await?;
