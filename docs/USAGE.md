@@ -145,9 +145,15 @@ youtu.be/dQw4w9WgXcQ?t=43                         → uses the link's own timest
 - **Queue:** a couple of files are processed at once and the rest wait their
   turn, with a live status message. Each person can have 3 files processing at
   a time (the admin, 200).
+- **Restarts:** the bot restarts when it is updated. Files that were waiting
+  or being processed are not lost: the status changes to "🔄 The bot
+  restarted. Picking your file up again…" and it carries on. If the bot stops
+  on the same file 3 times in a row, it gives up and asks you to send it again
+  later.
 - **Storage budget:** the bot refuses new sounds once its storage is full.
 - **Duplicates:** the same file is saved once; sending it again points you to
-  the existing sound. Different slices of one voice note are different sounds,
+  the existing sound, and sending it again while the first is still queued
+  gets "already in the queue". Different slices of one voice note are different sounds,
   and the same YouTube video with the same start and end is one sound.
   Different files that *sound* the same are handled below.
 
