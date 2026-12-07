@@ -1,0 +1,10 @@
+/target
+
+# Secrets: never commit the real env file
+.env
+
+# Runtime data: SQLite DB and stored audio (lives on the NAS volume)
+/data/
+*.db
+*.db-shm
+*.db-wal
