@@ -120,7 +120,7 @@ pub fn spectrogram(samples: &[f32]) -> (Vec<f32>, usize) {
     let mut input = fft.make_input_vec();
     let mut spectrum = fft.make_output_vec();
     let mut scratch = fft.make_scratch_vec();
-    for (f, row) in out.chunks_exact_mut(BINS).enumerate() {
+    for (f, row) in out.as_chunks_mut::<BINS>().0.iter_mut().enumerate() {
         let chunk = &samples[f * HOP..f * HOP + FRAME];
         for ((x, &s), &w) in input.iter_mut().zip(chunk).zip(&window) {
             *x = s * w;
@@ -417,13 +417,27 @@ pub async fn decode(path: &Path) -> Result<Vec<f32>> {
     if !status.success() {
         bail!("ffmpeg failed: {}", err.trim());
     }
-    // A trailing partial sample (if ffmpeg was cut off) is dropped.
-    Ok(raw
-        .as_chunks::<4>()
+    Ok(samples_from_bytes(&raw))
+}
+
+/// `f32` samples from raw little-endian bytes; a trailing partial sample is
+/// dropped and at most `MAX_SECONDS` are kept.
+fn samples_from_bytes(raw: &[u8]) -> Vec<f32> {
+    raw.as_chunks::<4>()
         .0
         .iter()
+        .take(MAX_SECONDS * SAMPLE_RATE)
         .map(|c| f32::from_le_bytes(*c))
-        .collect())
+        .collect()
+}
+
+/// Fingerprint raw mono `f32le` samples at [`SAMPLE_RATE`] written by ffmpeg
+/// (the job's own run; see `media::Pcm`).
+pub async fn fingerprint_pcm(path: &Path) -> Result<Vec<Landmark>> {
+    let raw = tokio::fs::read(path).await?;
+    tokio::task::spawn_blocking(move || fingerprint(&samples_from_bytes(&raw)))
+        .await
+        .context("fingerprint task failed")
 }
 
 /// Fingerprint an audio file: decode with ffmpeg, then the CPU-heavy part on

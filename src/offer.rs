@@ -64,11 +64,23 @@ pub struct Checked {
     pub matches: Vec<Candidate>,
 }
 
-/// Fingerprint `original` and look for similar saved sounds. Never fails: if
+/// Fingerprint a new sound and look for similar saved sounds. `pcm` is the
+/// decoded samples the job's ffmpeg run already wrote; without them (or if
+/// they cannot be read) the stored `original` is decoded again. Never fails: if
 /// anything goes wrong it is logged and the sound is treated as new, because
 /// this check is a courtesy and must not stop anyone from adding sounds.
-pub async fn check(state: &AppState, original: &Path) -> Checked {
-    let fp = match fingerprint::fingerprint_file(original).await {
+pub async fn check(state: &AppState, original: &Path, pcm: Option<&Path>) -> Checked {
+    let from_pcm = match pcm {
+        Some(pcm) => fingerprint::fingerprint_pcm(pcm)
+            .await
+            .map_err(|e| log::warn!("could not read the decoded samples: {e:#}"))
+            .ok(),
+        None => None,
+    };
+    let fp = match match from_pcm {
+        Some(fp) => Ok(fp),
+        None => fingerprint::fingerprint_file(original).await,
+    } {
         Ok(fp) => fp,
         Err(e) => {
             log::warn!("could not fingerprint a new sound: {e:#}");
@@ -931,7 +943,7 @@ mod tests {
     async fn check_treats_an_unreadable_file_as_new() {
         let dir = tempfile::tempdir().unwrap();
         let state = state_in(dir.path(), "10").await;
-        let c = check(&state, &dir.path().join("missing.mka")).await;
+        let c = check(&state, &dir.path().join("missing.mka"), None).await;
         assert!(c.fingerprint.is_none() && c.matches.is_empty());
     }
 

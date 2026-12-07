@@ -26,7 +26,7 @@ use crate::{
     AppState, TgBot,
     config::Config,
     db::{self, NewSound},
-    fingerprint::Landmark,
+    fingerprint::{self, Landmark},
     health, media, offer, similar,
     status::{Status, reply_params},
     storage,
@@ -320,19 +320,30 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
         _ => None,
     };
     let ogg = work.path().join("voice.ogg");
-    // One ffmpeg run writes the original and, when needed, the voice too:
-    // a separate run per output cost a whole extra process per job.
-    if reuse_voice_id.is_some() {
-        media::extract_original(&input, &original, &probe.audio_codec, cut).await?;
-    } else {
+    // One ffmpeg run writes the original, the voice when needed, and the raw
+    // samples the fingerprint is computed from: a separate run per output
+    // cost a whole extra process each.
+    let pcm_path = work.path().join("fingerprint.pcm");
+    if reuse_voice_id.is_none() {
         status.set("🎛️ Converting to a voice message…").await;
-        media::extract_original_and_voice(&input, &original, &ogg, &probe.audio_codec, cut).await?;
     }
+    let have_pcm = media::extract_for_job(
+        &input,
+        &original,
+        reuse_voice_id.is_none().then_some(ogg.as_path()),
+        &probe.audio_codec,
+        cut,
+        media::Pcm {
+            path: &pcm_path,
+            rate: fingerprint::SAMPLE_RATE as u32,
+        },
+    )
+    .await?;
     let original_bytes = tokio::fs::metadata(&original).await?.len();
 
     // Fingerprint it and look for saved sounds that sound the same. A
     // near-duplicate is not refused: the user sees both and chooses (below).
-    let checked = offer::check(state, &original).await;
+    let checked = offer::check(state, &original, have_pcm.then_some(pcm_path.as_path())).await;
     if !checked.matches.is_empty() {
         offer::ensure_room(&state.pool, job.user).await?;
         offer::show_existing(bot, job.chat, job.message, &checked.matches).await;
@@ -913,6 +924,108 @@ mod tests {
             labels: text::parse_labels(caption),
             fallback_title: None,
         }
+    }
+
+    fn pcm(path: &Path) -> media::Pcm<'_> {
+        media::Pcm {
+            path,
+            rate: fingerprint::SAMPLE_RATE as u32,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_jobs_own_samples_give_the_same_fingerprint_as_decoding_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (original, ogg, raw) = (
+            dir.path().join("o.mka"),
+            dir.path().join("v.ogg"),
+            dir.path().join("fp.pcm"),
+        );
+        let (wav, mp3) = (dir.path().join("in.wav"), dir.path().join("in.mp3"));
+        make_clip(&wav, "300+150*mod(floor(t*7)*5,11)");
+        convert(&wav, &mp3);
+        // WAV: the original is the same samples, so the landmarks are identical.
+        // MP3: the stored copy sits in another container whose encoder-delay
+        // handling can shift the start by a frame or two: clearly alike (the shift is not a multiple of the 16 ms frame step), not equal.
+        for (input, exact) in [(&wav, true), (&mp3, false)] {
+            let p = media::probe(input).await.unwrap();
+            for voice in [Some(ogg.as_path()), None] {
+                let wrote = media::extract_for_job(
+                    input,
+                    &original,
+                    voice,
+                    &p.audio_codec,
+                    None,
+                    pcm(&raw),
+                )
+                .await
+                .unwrap();
+                assert!(wrote);
+                let bytes = std::fs::metadata(&raw).unwrap().len() as f64;
+                let secs = bytes / 4.0 / fingerprint::SAMPLE_RATE as f64;
+                assert!((secs - 3.0).abs() < 0.1, "3 s of samples, got {secs}");
+                let fast = fingerprint::fingerprint_pcm(&raw).await.unwrap();
+                let slow = fingerprint::fingerprint_file(&original).await.unwrap();
+                assert!(!fast.is_empty());
+                if exact {
+                    assert!(fast == slow, "same samples, same landmarks");
+                } else {
+                    let m = fingerprint::compare(&fast, &slow);
+                    assert!(m.is_similar() && m.aligned > 100, "{m:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_gives_samples_that_still_match_the_stored_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wav, original, raw) = (
+            dir.path().join("in.wav"),
+            dir.path().join("o.mka"),
+            dir.path().join("fp.pcm"),
+        );
+        make_clip(&wav, "300+150*mod(floor(t*7)*5,11)");
+        let cut = media::Cut {
+            start_secs: 0.5,
+            length_secs: 2.0,
+        };
+        let p = media::probe(&wav).await.unwrap();
+        assert!(
+            media::extract_for_job(&wav, &original, None, &p.audio_codec, Some(cut), pcm(&raw))
+                .await
+                .unwrap()
+        );
+        let fast = fingerprint::fingerprint_pcm(&raw).await.unwrap();
+        let slow = fingerprint::fingerprint_file(&original).await.unwrap();
+        let m = fingerprint::compare(&fast, &slow);
+        assert!(m.is_similar() && m.similarity > 0.8, "{m:?}");
+    }
+
+    #[tokio::test]
+    async fn if_the_samples_output_fails_the_job_still_gets_its_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wav, original) = (dir.path().join("in.wav"), dir.path().join("o.mka"));
+        make_clip(&wav, "300+150*mod(floor(t*7)*5,11)");
+        let p = media::probe(&wav).await.unwrap();
+        // The samples can't be written (no such folder): ffmpeg fails, and the
+        // job must be repeated without that output rather than lost.
+        let nowhere = dir.path().join("no-such-folder").join("fp.pcm");
+        let wrote =
+            media::extract_for_job(&wav, &original, None, &p.audio_codec, None, pcm(&nowhere))
+                .await
+                .unwrap();
+        assert!(!wrote, "told the caller there are no samples");
+        assert!(original.metadata().unwrap().len() > 0);
+        assert!(!nowhere.exists());
+        // And an input that fails either way is still an error.
+        let bad = dir.path().join("bad.wav");
+        std::fs::write(&bad, b"not audio").unwrap();
+        assert!(
+            media::extract_for_job(&bad, &original, None, "pcm_s16le", None, pcm(&nowhere))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
