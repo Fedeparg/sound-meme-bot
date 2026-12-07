@@ -108,6 +108,7 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     #[test]
     fn activity_keeps_the_newest_id() {
@@ -121,9 +122,198 @@ mod tests {
     }
 
     #[test]
+    fn first_message_in_a_chat_is_recorded_even_if_its_id_is_small_or_zero() {
+        let a = ChatActivity::default();
+        a.user_wrote(ChatId(1), MessageId(0));
+        assert_eq!(a.latest_user_message(ChatId(1)), Some(MessageId(0)));
+        a.user_wrote(ChatId(2), MessageId(1));
+        assert_eq!(a.latest_user_message(ChatId(2)), Some(MessageId(1)));
+    }
+
+    #[test]
+    fn same_id_twice_changes_nothing() {
+        let a = ChatActivity::default();
+        a.user_wrote(ChatId(1), MessageId(5));
+        a.user_wrote(ChatId(1), MessageId(5));
+        assert_eq!(a.latest_user_message(ChatId(1)), Some(MessageId(5)));
+    }
+
+    #[test]
+    fn ids_only_ever_increase_over_a_shuffled_sequence() {
+        let a = ChatActivity::default();
+        let mut seen_max = 0;
+        for id in [3, 9, 1, 9, 4, 12, 2, 12, 11] {
+            a.user_wrote(ChatId(1), MessageId(id));
+            seen_max = seen_max.max(id);
+            assert_eq!(a.latest_user_message(ChatId(1)), Some(MessageId(seen_max)));
+        }
+    }
+
+    #[test]
+    fn chats_are_independent_including_negative_group_ids() {
+        let a = ChatActivity::default();
+        a.user_wrote(ChatId(1), MessageId(100));
+        a.user_wrote(ChatId(-1001234567890), MessageId(5));
+        a.user_wrote(ChatId(0), MessageId(7));
+        assert_eq!(a.latest_user_message(ChatId(1)), Some(MessageId(100)));
+        assert_eq!(
+            a.latest_user_message(ChatId(-1001234567890)),
+            Some(MessageId(5))
+        );
+        assert_eq!(a.latest_user_message(ChatId(0)), Some(MessageId(7)));
+        assert_eq!(a.latest_user_message(ChatId(-1)), None);
+    }
+
+    #[test]
+    fn many_chats_each_keep_their_own_latest() {
+        let a = ChatActivity::default();
+        for chat in 0..1000 {
+            a.user_wrote(ChatId(chat), MessageId(chat as i32 + 1));
+            a.user_wrote(ChatId(chat), MessageId(1)); // older: ignored
+        }
+        for chat in 0..1000 {
+            assert_eq!(
+                a.latest_user_message(ChatId(chat)),
+                Some(MessageId(chat as i32 + 1))
+            );
+        }
+        assert_eq!(a.latest_user_message(ChatId(1000)), None);
+    }
+
+    #[test]
+    fn clones_share_the_same_state() {
+        let a = ChatActivity::default();
+        let b = a.clone();
+        b.user_wrote(ChatId(1), MessageId(3));
+        assert_eq!(a.latest_user_message(ChatId(1)), Some(MessageId(3)));
+        a.user_wrote(ChatId(1), MessageId(4));
+        assert_eq!(b.latest_user_message(ChatId(1)), Some(MessageId(4)));
+    }
+
+    #[test]
+    fn separate_defaults_do_not_share_state() {
+        let a = ChatActivity::default();
+        let b = ChatActivity::default();
+        a.user_wrote(ChatId(1), MessageId(3));
+        assert_eq!(b.latest_user_message(ChatId(1)), None);
+    }
+
+    #[test]
+    fn concurrent_writers_to_one_chat_end_with_the_global_max() {
+        let a = ChatActivity::default();
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let a = a.clone();
+                thread::spawn(move || {
+                    // Each thread writes interleaved ids; thread 7 holds the largest.
+                    for i in 0..500 {
+                        a.user_wrote(ChatId(1), MessageId(i * 8 + t));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(
+            a.latest_user_message(ChatId(1)),
+            Some(MessageId(499 * 8 + 7))
+        );
+    }
+
+    #[test]
+    fn concurrent_writers_to_many_chats_do_not_lose_updates() {
+        let a = ChatActivity::default();
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                let a = a.clone();
+                thread::spawn(move || {
+                    for chat in 0..100 {
+                        a.user_wrote(ChatId(chat), MessageId(t * 10 + chat as i32));
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        for chat in 0..100 {
+            assert_eq!(
+                a.latest_user_message(ChatId(chat)),
+                Some(MessageId(70 + chat as i32))
+            );
+        }
+    }
+
+    #[test]
+    fn readers_and_writers_at_the_same_time_never_see_ids_go_backwards() {
+        let a = ChatActivity::default();
+        let writer = {
+            let a = a.clone();
+            thread::spawn(move || {
+                for i in 1..=2000 {
+                    a.user_wrote(ChatId(1), MessageId(i));
+                }
+            })
+        };
+        let reader = {
+            let a = a.clone();
+            thread::spawn(move || {
+                let mut last = 0;
+                for _ in 0..2000 {
+                    if let Some(MessageId(id)) = a.latest_user_message(ChatId(1)) {
+                        assert!(id >= last, "went from {last} back to {id}");
+                        last = id;
+                    }
+                }
+            })
+        };
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert_eq!(a.latest_user_message(ChatId(1)), Some(MessageId(2000)));
+    }
+
+    #[test]
     fn buried_only_by_newer_user_messages() {
         assert!(!is_buried(MessageId(5), None));
         assert!(!is_buried(MessageId(5), Some(MessageId(4))));
         assert!(is_buried(MessageId(5), Some(MessageId(6))));
+    }
+
+    #[test]
+    fn same_id_is_not_buried() {
+        assert!(!is_buried(MessageId(5), Some(MessageId(5))));
+        assert!(!is_buried(MessageId(0), Some(MessageId(0))));
+    }
+
+    #[test]
+    fn buried_at_the_edges_of_the_id_range() {
+        assert!(is_buried(MessageId(0), Some(MessageId(1))));
+        assert!(is_buried(
+            MessageId(i32::MAX - 1),
+            Some(MessageId(i32::MAX))
+        ));
+        assert!(!is_buried(MessageId(i32::MAX), Some(MessageId(i32::MAX))));
+        assert!(!is_buried(MessageId(i32::MAX), Some(MessageId(0))));
+    }
+
+    #[test]
+    fn buried_status_follows_the_activity_tracker() {
+        let a = ChatActivity::default();
+        let chat = ChatId(1);
+        let status = MessageId(10);
+        assert!(
+            !is_buried(status, a.latest_user_message(chat)),
+            "chat never seen"
+        );
+        a.user_wrote(chat, MessageId(9));
+        assert!(
+            !is_buried(status, a.latest_user_message(chat)),
+            "user wrote before the status"
+        );
+        a.user_wrote(chat, MessageId(11));
+        assert!(is_buried(status, a.latest_user_message(chat)));
+        a.user_wrote(chat, MessageId(10)); // out-of-order older message: stays buried
+        assert!(is_buried(status, a.latest_user_message(chat)));
     }
 }
