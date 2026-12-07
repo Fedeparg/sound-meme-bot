@@ -49,7 +49,7 @@ pub async fn on_command(
         return Ok(());
     };
     let reply = match cmd {
-        Command::Start | Command::Help => HELP.replace("{bot}", &me.username()),
+        Command::Start | Command::Help => HELP.replace("{bot}", me.username()),
         Command::Mine => {
             let sounds = db::list_by_user(&state.pool, user.0 as i64, 100).await?;
             if sounds.is_empty() {

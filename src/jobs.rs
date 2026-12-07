@@ -200,11 +200,22 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
     };
 
     // 6. Final caption on the voice itself; the status message is no longer needed.
+    //    The sound is already saved, so from here on failures are only logged:
+    //    reporting "something went wrong" now would be wrong.
     let caption = text::saved_caption(id, &labels.title, &labels.tags.join(" "));
-    bot.edit_message_caption(job.chat, sent.id)
-        .caption(caption)
-        .await?;
-    let _ = bot.delete_message(job.chat, status.message_id()).await;
+    match bot
+        .edit_message_caption(job.chat, sent.id)
+        .caption(caption.clone())
+        .await
+    {
+        Ok(_) => {
+            let _ = bot.delete_message(job.chat, status.message_id()).await;
+        }
+        Err(e) => {
+            log::warn!("could not set caption on sound #{id}: {e}");
+            status.set(&caption).await;
+        }
+    }
 
     let used_after = used_before + original_bytes;
     if storage::crossed_warning(used_before, used_after, cfg.storage_warn_bytes) {
