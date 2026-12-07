@@ -17,6 +17,8 @@ use teloxide::{
     types::{ChatId, MessageId, ReplyParameters},
 };
 
+use crate::TgBot;
+
 /// Newest message id the user sent, per chat. Shared by all handlers.
 ///
 /// `Arc<Mutex<...>>` is the usual "shared mutable state" combo: `Arc` lets many
@@ -51,7 +53,7 @@ pub fn is_buried(status: MessageId, latest_user: Option<MessageId>) -> bool {
 }
 
 pub struct Status {
-    bot: Bot,
+    bot: TgBot,
     chat: ChatId,
     /// The user's message this job is about; fresh statuses reply to it.
     about: MessageId,
@@ -61,7 +63,7 @@ pub struct Status {
 
 impl Status {
     pub async fn post(
-        bot: Bot,
+        bot: TgBot,
         chat: ChatId,
         about: MessageId,
         activity: ChatActivity,

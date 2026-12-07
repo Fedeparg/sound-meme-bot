@@ -11,7 +11,7 @@ use teloxide::{
 };
 
 use crate::{
-    AppState,
+    AppState, TgBot,
     commands::Command,
     db,
     jobs::{self, Job, MAX_JOBS_PER_USER, Source},
@@ -55,7 +55,7 @@ pub fn fallback_text(max_clip_seconds: u32) -> String {
 // ---------- handlers ----------
 
 pub async fn on_command(
-    bot: Bot,
+    bot: TgBot,
     msg: Message,
     me: Me,
     cmd: Command,
@@ -102,7 +102,7 @@ pub async fn on_command(
 }
 
 /// Any non-command message in a private chat.
-pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> HandlerResult {
+pub async fn on_message(bot: TgBot, msg: Message, me: Me, state: AppState) -> HandlerResult {
     let Some(user) = msg.from.as_ref().map(|u| u.id) else {
         return Ok(());
     };
@@ -196,7 +196,7 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
 
 /// Shared by files and YouTube links: show the existing sound if it's a
 /// duplicate, enforce the per-user limit, then process in the background.
-async fn enqueue(bot: Bot, state: AppState, job: Job) -> HandlerResult {
+async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
     // Exact duplicate (same Telegram file, or same video and times).
     if let Some(existing) = db::find_by_unique_id(&state.pool, &job.source_unique_id).await? {
         bot.send_voice(job.chat, InputFile::file_id(FileId(existing.voice_file_id)))
@@ -221,7 +221,7 @@ async fn enqueue(bot: Bot, state: AppState, job: Job) -> HandlerResult {
     Ok(())
 }
 
-pub async fn on_inline(bot: Bot, q: InlineQuery, state: AppState) -> HandlerResult {
+pub async fn on_inline(bot: TgBot, q: InlineQuery, state: AppState) -> HandlerResult {
     let offset = parse_offset(&q.offset);
     let sounds = db::search(&state.pool, &q.query, INLINE_PAGE, offset).await?;
     let next = next_offset(offset, sounds.len(), INLINE_PAGE);

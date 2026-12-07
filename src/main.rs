@@ -16,6 +16,13 @@ use teloxide::{prelude::*, utils::command::BotCommands};
 
 use crate::{commands::Command, config::Config, jobs::Queue, status::ChatActivity};
 
+/// The bot as every handler and job sees it: requests go through teloxide's
+/// `Throttle`, which spaces them out to Telegram's rate limits (about one
+/// message per second per chat) and waits and retries when Telegram answers
+/// "too many requests". Without it, dropping 40 files on the bot at once
+/// makes 40 "Got it" messages in a second, and some of them fail.
+pub type TgBot = teloxide::adaptors::Throttle<Bot>;
+
 /// Everything handlers need, cloned into each one. Each field is cheap to
 /// clone: the pool and the `Arc`s are just reference-counted pointers.
 #[derive(Clone)]
@@ -62,7 +69,9 @@ async fn main() -> anyhow::Result<()> {
     let client = teloxide::net::default_reqwest_settings()
         .timeout(Duration::from_secs(120))
         .build()?;
-    let bot = Bot::with_client(token, client);
+    // `throttle` spawns its worker task, so it needs the tokio runtime (we're in it).
+    let bot: TgBot =
+        Bot::with_client(token, client).throttle(teloxide::adaptors::throttle::Limits::default());
     bot.set_my_commands(Command::bot_commands()).await?;
     log::info!("Starting @{}", bot.get_me().await?.username());
 

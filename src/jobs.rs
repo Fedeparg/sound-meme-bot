@@ -23,7 +23,7 @@ use teloxide::{
 use tokio::io::AsyncWriteExt;
 
 use crate::{
-    AppState,
+    AppState, TgBot,
     db::{self, NewSound},
     media,
     status::{Status, reply_params},
@@ -146,7 +146,7 @@ pub struct Job {
 
 /// Start processing in the background and return right away.
 /// `slot` is held for the whole job and released when the task ends.
-pub fn spawn(bot: Bot, state: AppState, job: Job, slot: UserSlot) {
+pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
     tokio::spawn(async move {
         let _slot = slot;
         let (chat, message) = (job.chat, job.message);
@@ -176,7 +176,7 @@ pub fn spawn(bot: Bot, state: AppState, job: Job, slot: UserSlot) {
     });
 }
 
-async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Result<()> {
+async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> Result<()> {
     let cfg = &state.cfg;
 
     // 1. Wait for a free slot. `waiting` is only for the status message.
@@ -434,7 +434,7 @@ pub fn queued_text(waiting_ahead: usize) -> String {
     }
 }
 
-async fn download(bot: &Bot, file_id: &FileId, dest: &Path) -> Result<()> {
+async fn download(bot: &TgBot, file_id: &FileId, dest: &Path) -> Result<()> {
     // Telegram refuses getFile for files over 20 MB. Usually the handler catches
     // that from the size, but Telegram doesn't always tell us the size.
     let file = bot.get_file(file_id.clone()).await.map_err(|e| {
