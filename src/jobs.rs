@@ -23,12 +23,14 @@ use teloxide::{
 use tokio::io::AsyncWriteExt;
 
 use crate::{
-    AppState,
+    AppState, TgBot,
+    config::Config,
     db::{self, NewSound},
     media,
     status::{Status, reply_params},
     storage,
     text::{self, Labels},
+    usage::{self, Event, Kind},
     youtube::{self, Span},
 };
 
@@ -52,6 +54,23 @@ pub(crate) fn user_err(msg: impl Into<String>) -> anyhow::Error {
 /// this stops one person from flooding it with 200 uploads.
 pub const MAX_JOBS_PER_USER: usize = 3;
 
+/// The admin (`ADMIN_ID`) can drop a whole folder of sounds on the bot at
+/// once: extra files wait in the queue instead of being refused. Still capped,
+/// so a mistake (dragging in a folder of 5,000 files) can't pile up forever.
+/// Queued jobs hold no files: each downloads only once it gets a turn.
+pub const MAX_JOBS_PER_ADMIN: usize = 200;
+// Checked when compiling: the admin limit must be the bigger one.
+const _: () = assert!(MAX_JOBS_PER_ADMIN > MAX_JOBS_PER_USER);
+
+/// How many files `user` may have in the queue at once.
+pub fn job_limit(cfg: &Config, user: UserId) -> usize {
+    if cfg.admin_id == Some(user) {
+        MAX_JOBS_PER_ADMIN
+    } else {
+        MAX_JOBS_PER_USER
+    }
+}
+
 /// Shared queue state: the semaphore, a counter of waiting jobs, and how many
 /// jobs each user has in flight.
 #[derive(Clone)]
@@ -70,12 +89,13 @@ impl Queue {
         }
     }
 
-    /// Reserve one of the user's slots, or `None` if they're at the limit.
-    /// The slot is given back automatically when the returned guard is dropped.
-    pub fn try_reserve(&self, user: UserId) -> Option<UserSlot> {
+    /// Reserve one of the user's slots, or `None` if they already have `limit`
+    /// (see [`job_limit`]). The slot is given back automatically when the
+    /// returned guard is dropped.
+    pub fn try_reserve(&self, user: UserId, limit: usize) -> Option<UserSlot> {
         let mut map = self.per_user.lock().unwrap();
         let count = map.entry(user).or_insert(0);
-        if *count >= MAX_JOBS_PER_USER {
+        if *count >= limit {
             return None;
         }
         *count += 1;
@@ -130,6 +150,22 @@ pub enum Source {
     YouTube(youtube::Clip),
 }
 
+impl Source {
+    /// Short name for usage stats.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Source::Telegram {
+                is_voice: true,
+                span: None,
+                ..
+            } => "voice",
+            Source::Telegram { span: Some(_), .. } => "trimmed upload",
+            Source::Telegram { .. } => "upload",
+            Source::YouTube(_) => "youtube",
+        }
+    }
+}
+
 /// What the user sent us, already validated by the handler.
 pub struct Job {
     pub chat: ChatId,
@@ -146,7 +182,7 @@ pub struct Job {
 
 /// Start processing in the background and return right away.
 /// `slot` is held for the whole job and released when the task ends.
-pub fn spawn(bot: Bot, state: AppState, job: Job, slot: UserSlot) {
+pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
     tokio::spawn(async move {
         let _slot = slot;
         let (chat, message) = (job.chat, job.message);
@@ -163,20 +199,34 @@ pub fn spawn(bot: Bot, state: AppState, job: Job, slot: UserSlot) {
             Err(e) => return log::error!("could not post status: {e}"),
         };
 
-        if let Err(e) = run(&bot, &state, &job, &mut status).await {
-            let text = match e.downcast_ref::<UserError>() {
-                Some(user_error) => format!("❌ {user_error}"),
-                None => {
-                    log::error!("job for chat {chat} failed: {e:#}");
-                    "❌ Something went wrong processing that file. Try again later.".to_string()
-                }
-            };
-            status.set(&text).await;
+        let started = std::time::Instant::now();
+        let user = job.user.0 as i64;
+        match run(&bot, &state, &job, &mut status).await {
+            Ok(id) => {
+                let ms = started.elapsed().as_millis() as i64;
+                let added = Event::new(Kind::Added, user).sound(id).ms(ms);
+                let added = added.detail(job.source.kind());
+                usage::record(&state.pool, added, usage::now()).await;
+            }
+            Err(e) => {
+                let (text, reason) = match e.downcast_ref::<UserError>() {
+                    Some(user_error) => (format!("❌ {user_error}"), user_error.0.clone()),
+                    None => {
+                        log::error!("job for chat {chat} failed: {e:#}");
+                        let text = "❌ Something went wrong processing that file. Try again later.";
+                        (text.to_string(), "internal error".to_string())
+                    }
+                };
+                let failed = Event::new(Kind::Failed, user).detail(&reason);
+                usage::record(&state.pool, failed, usage::now()).await;
+                status.set(&text).await;
+            }
         }
     });
 }
 
-async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Result<()> {
+/// Process one job; returns the new sound's id.
+async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> Result<i64> {
     let cfg = &state.cfg;
 
     // 1. Wait for a free slot. `waiting` is only for the status message.
@@ -279,15 +329,8 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
 
     // 5. Save: budget check + move file + insert, under one lock so two jobs
     //    can't both squeeze into the last few MB.
-    let labels = job.labels.clone().unwrap_or_else(|| Labels {
-        title: text::truncate_chars(
-            job.fallback_title
-                .as_deref()
-                .or(title_from_source.as_deref())
-                .unwrap_or("untitled"),
-            text::MAX_TITLE_CHARS,
-        ),
-        tags: vec![],
+    let labels = job.labels.clone().unwrap_or_else(|| {
+        default_labels(job.fallback_title.as_deref(), title_from_source.as_deref())
     });
     let saved = save(
         state,
@@ -336,7 +379,7 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
         );
         storage::notify_owner(cfg, &text).await;
     }
-    Ok(())
+    Ok(id)
 }
 
 /// Returns the new sound id and the storage used before it was added.
@@ -445,7 +488,7 @@ pub fn queued_text(waiting_ahead: usize) -> String {
     }
 }
 
-async fn download(bot: &Bot, file_id: &FileId, dest: &Path) -> Result<()> {
+async fn download(bot: &TgBot, file_id: &FileId, dest: &Path) -> Result<()> {
     // Telegram refuses getFile for files over 20 MB. Usually the handler catches
     // that from the size, but Telegram doesn't always tell us the size.
     let file = bot.get_file(file_id.clone()).await.map_err(|e| {
@@ -460,23 +503,211 @@ async fn download(bot: &Bot, file_id: &FileId, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Labels for a sound sent without a caption.
+///
+/// - A file's own name or song title (`fallback`) is read like a caption, so
+///   `vine_boom #boom #classic.mp3` becomes "vine boom" tagged boom, classic.
+///   That lets the admin drop a folder of well-named files with no typing.
+///   Underscores become spaces, since file names rarely have real spaces.
+/// - Otherwise the source's own title (a YouTube video's), taken as is: video
+///   titles are full of `#shorts`-style hashtags that aren't our tags.
+/// - Otherwise "untitled".
+pub fn default_labels(fallback: Option<&str>, source_title: Option<&str>) -> Labels {
+    if let Some(labels) = fallback.and_then(|f| text::parse_labels(&f.replace('_', " "))) {
+        return labels;
+    }
+    Labels {
+        title: text::truncate_chars(source_title.unwrap_or("untitled"), text::MAX_TITLE_CHARS)
+            .trim_end()
+            .to_string(),
+        tags: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_kinds_name_each_way_of_adding() {
+        let tg = |is_voice, span| Source::Telegram {
+            file_id: FileId("f".into()),
+            is_voice,
+            span,
+        };
+        let span = Some(Span {
+            start_ms: 0,
+            end_ms: 1000,
+        });
+        assert_eq!(tg(true, None).kind(), "voice");
+        assert_eq!(tg(false, None).kind(), "upload");
+        assert_eq!(tg(true, span).kind(), "trimmed upload");
+        assert_eq!(tg(false, span).kind(), "trimmed upload");
+    }
+
+    fn labels(title: &str, tags: &[&str]) -> Labels {
+        Labels {
+            title: title.into(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn file_names_carry_title_and_tags() {
+        assert_eq!(
+            default_labels(Some("vine boom #boom #classic"), None),
+            labels("vine boom", &["boom", "classic"])
+        );
+        assert_eq!(
+            default_labels(Some("vine_boom_#boom"), None),
+            labels("vine boom", &["boom"]),
+            "underscores are spaces"
+        );
+        assert_eq!(
+            default_labels(Some("Airhorn #LOUD #loud"), None),
+            labels("Airhorn", &["loud"]),
+            "tags are lowercased and deduplicated, the title keeps its case"
+        );
+    }
+
+    #[test]
+    fn a_plain_file_name_is_just_the_title() {
+        assert_eq!(
+            default_labels(Some("track01"), None),
+            labels("track01", &[])
+        );
+        assert_eq!(
+            default_labels(Some("bruh"), Some("video title")),
+            labels("bruh", &[]),
+            "the file name wins over the source title"
+        );
+    }
+
+    #[test]
+    fn only_tags_in_a_file_name_become_the_title() {
+        assert_eq!(
+            default_labels(Some("#wow #epic"), None),
+            labels("wow epic", &["wow", "epic"])
+        );
+    }
+
+    #[test]
+    fn an_unusable_file_name_falls_back() {
+        for name in ["", "   ", "___", "#", "# #"] {
+            assert_eq!(
+                default_labels(Some(name), Some("Video title")),
+                labels("Video title", &[]),
+                "{name:?}"
+            );
+            assert_eq!(
+                default_labels(Some(name), None),
+                labels("untitled", &[]),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_titles_keep_their_hashtags_as_text() {
+        assert_eq!(
+            default_labels(None, Some("Funny cat #shorts #viral")),
+            labels("Funny cat #shorts #viral", &[])
+        );
+    }
+
+    #[test]
+    fn nothing_at_all_is_untitled() {
+        assert_eq!(default_labels(None, None), labels("untitled", &[]));
+    }
+
+    #[test]
+    fn long_names_are_cut_to_the_title_limit() {
+        let long = "a".repeat(text::MAX_TITLE_CHARS + 50);
+        let from_file = default_labels(Some(&format!("{long} #tag")), None);
+        assert_eq!(from_file.title.chars().count(), text::MAX_TITLE_CHARS);
+        assert_eq!(from_file.tags, vec!["tag".to_string()]);
+        let from_source = default_labels(None, Some(&long));
+        assert_eq!(from_source.title.chars().count(), text::MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn accents_and_emoji_in_file_names_survive() {
+        assert_eq!(
+            default_labels(Some("canción_épica 🔥 #españa"), None),
+            labels("canción épica 🔥", &["españa"])
+        );
+    }
+
+    /// A config with only `ADMIN_ID` set (or nothing), the rest defaults.
+    fn cfg_with_admin(admin: Option<&str>) -> Config {
+        let admin = admin.map(str::to_string);
+        Config::from_lookup(|k| (k == "ADMIN_ID").then(|| admin.clone()).flatten()).unwrap()
+    }
+
+    #[test]
+    fn admin_may_queue_a_whole_folder_others_three() {
+        let cfg = cfg_with_admin(Some("42"));
+        assert_eq!(job_limit(&cfg, UserId(42)), MAX_JOBS_PER_ADMIN);
+        assert_eq!(job_limit(&cfg, UserId(7)), MAX_JOBS_PER_USER);
+    }
+
+    #[test]
+    fn without_an_admin_everyone_gets_the_normal_limit() {
+        let cfg = cfg_with_admin(None);
+        assert_eq!(job_limit(&cfg, UserId(42)), MAX_JOBS_PER_USER);
+        assert_eq!(job_limit(&cfg, UserId(0)), MAX_JOBS_PER_USER);
+    }
+
+    #[test]
+    fn admin_queue_fills_to_its_own_limit_without_touching_others() {
+        let q = Queue::new(2);
+        let admin = UserId(42);
+        let held: Vec<_> = (0..MAX_JOBS_PER_ADMIN)
+            .map(|i| {
+                q.try_reserve(admin, MAX_JOBS_PER_ADMIN)
+                    .unwrap_or_else(|| panic!("slot {i} refused"))
+            })
+            .collect();
+        assert!(
+            q.try_reserve(admin, MAX_JOBS_PER_ADMIN).is_none(),
+            "one past the admin limit"
+        );
+        assert_eq!(q.in_flight(admin), MAX_JOBS_PER_ADMIN);
+        assert!(
+            q.try_reserve(UserId(7), MAX_JOBS_PER_USER).is_some(),
+            "a normal user is unaffected by the admin's queue"
+        );
+        drop(held);
+        assert_eq!(q.in_flight(admin), 0, "every slot came back");
+    }
+
+    #[test]
+    fn a_limit_of_zero_refuses_everything() {
+        let q = Queue::new(2);
+        assert!(q.try_reserve(UserId(1), 0).is_none());
+        assert_eq!(
+            q.in_flight(UserId(1)),
+            0,
+            "a refusal leaves no entry behind"
+        );
+    }
 
     #[test]
     fn users_get_at_most_max_slots() {
         let q = Queue::new(2);
         let me = UserId(1);
         let slots: Vec<_> = (0..MAX_JOBS_PER_USER)
-            .map(|_| q.try_reserve(me).unwrap())
+            .map(|_| q.try_reserve(me, MAX_JOBS_PER_USER).unwrap())
             .collect();
-        assert!(q.try_reserve(me).is_none(), "one over the limit");
+        assert!(
+            q.try_reserve(me, MAX_JOBS_PER_USER).is_none(),
+            "one over the limit"
+        );
         assert_eq!(q.in_flight(me), MAX_JOBS_PER_USER);
         drop(slots);
         assert_eq!(q.in_flight(me), 0);
         assert!(
-            q.try_reserve(me).is_some(),
+            q.try_reserve(me, MAX_JOBS_PER_USER).is_some(),
             "slots come back after finishing"
         );
     }
@@ -485,11 +716,11 @@ mod tests {
     fn users_have_independent_limits() {
         let q = Queue::new(2);
         let _mine: Vec<_> = (0..MAX_JOBS_PER_USER)
-            .map(|_| q.try_reserve(UserId(1)).unwrap())
+            .map(|_| q.try_reserve(UserId(1), MAX_JOBS_PER_USER).unwrap())
             .collect();
-        assert!(q.try_reserve(UserId(1)).is_none());
+        assert!(q.try_reserve(UserId(1), MAX_JOBS_PER_USER).is_none());
         assert!(
-            q.try_reserve(UserId(2)).is_some(),
+            q.try_reserve(UserId(2), MAX_JOBS_PER_USER).is_some(),
             "someone else isn't blocked"
         );
     }
@@ -497,8 +728,8 @@ mod tests {
     #[test]
     fn dropping_one_slot_frees_exactly_one() {
         let q = Queue::new(2);
-        let a = q.try_reserve(UserId(1)).unwrap();
-        let _b = q.try_reserve(UserId(1)).unwrap();
+        let a = q.try_reserve(UserId(1), MAX_JOBS_PER_USER).unwrap();
+        let _b = q.try_reserve(UserId(1), MAX_JOBS_PER_USER).unwrap();
         drop(a);
         assert_eq!(q.in_flight(UserId(1)), 1);
     }
@@ -508,7 +739,7 @@ mod tests {
         let q = Queue::new(2);
         let q2 = q.clone();
         let result = std::thread::spawn(move || {
-            let _slot = q2.try_reserve(UserId(1)).unwrap();
+            let _slot = q2.try_reserve(UserId(1), MAX_JOBS_PER_USER).unwrap();
             panic!("job blew up");
         })
         .join();
@@ -522,7 +753,9 @@ mod tests {
         let handles: Vec<_> = (0..8)
             .map(|i| {
                 let q = q.clone();
-                std::thread::spawn(move || q.try_reserve(UserId(i % 2)).is_some())
+                std::thread::spawn(move || {
+                    q.try_reserve(UserId(i % 2), MAX_JOBS_PER_USER).is_some()
+                })
             })
             .collect();
         // Slots are dropped inside each thread right away, so every reserve succeeds.

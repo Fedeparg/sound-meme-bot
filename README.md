@@ -1,186 +1,89 @@
-# sound-meme-bot
+<p align="center">
+  <img src="assets/avatar.png" alt="The bot's avatar: a laughing purple speaker" width="150">
+</p>
 
-A Telegram bot for sound memes, written in Rust for fun and learning.
+<h1 align="center">sound-meme-bot</h1>
 
-- **Add a sound:** send the bot a voice message, audio file or video. Put the title and `#tags` in the caption: `bruh moment #bruh #classic`.
-- **Use a sound:** in any chat, type `@yourbot bruh` and tap a result. It's sent as a voice message.
-- **One shared library.** Anyone can add sounds. You can rename or delete only your own (`/mine`, `/rename 12 new title #tags`, `/delete 12`). An optional admin can manage everything.
+<p align="center">
+  <b>A soundboard that lives in your Telegram chats.</b><br>
+  Save a clip once, then send it anywhere by typing <code>@BruhBoxBot bruh</code>.
+</p>
 
-- **Keep only part of a sound:** start the caption with times, or reply to a forwarded voice note with them (see below).
-- **Add a sound from YouTube:** send the link with a start time (see below).
+<p align="center">
+  <a href="https://t.me/BruhBoxBot"><img src="assets/try-it.svg" alt="Try it: @BruhBoxBot on Telegram" height="48"></a>
+</p>
 
-Coming next: duplicate detection by acoustic fingerprint.
+<p align="center">
+  <a href="https://github.com/Fedeparg/sound-meme-bot/actions/workflows/ci.yml"><img src="https://github.com/Fedeparg/sound-meme-bot/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <img src="https://img.shields.io/badge/made%20with-Rust-B7410E?logo=rust&logoColor=white" alt="Made with Rust">
+  <img src="https://img.shields.io/badge/Telegram-bot-26A5E4?logo=telegram&logoColor=white" alt="Telegram bot">
+  <img src="https://img.shields.io/badge/self--hosted-Docker-2496ED?logo=docker&logoColor=white" alt="Self-hosted with Docker">
+</p>
 
-## Keep only part of an upload
+<p align="center">
+  <img src="assets/demo.svg" alt="1: send the bot a voice note captioned 'bruh moment #bruh' and it replies 'Saved as sound #12'. 2: in a group chat, type '@BruhBoxBot bruh' and pick from a list of matching sounds. 3: the sound is sent to the group as a voice message." width="100%">
+</p>
 
-Voice notes, audio files and videos can be trimmed with the same times as YouTube (`83`, `1:23`, `1:02:03`, decimals): a start, an optional end, then the title and `#tags`.
+## What it does
 
-- **Caption:** `0:05 0:12 bruh moment #bruh` keeps 0:05 to 0:12. `0:05 bruh` keeps `MAX_CLIP_SECONDS` (20 s) from 0:05. No leading time means the whole file, as before.
-- **Forwards:** Telegram can't add a caption when you forward, so forward the voice note to the bot and **reply to it** with `0:05 0:12 bruh #bruh` (or just a title). The reply carries the audio, so the bot keeps no state. Replying to the bot's own "Saved as sound #N" message still renames.
-- **Too long?** A file over the limit with no times gets a hint to reply with the part you want. With times, only the kept part must fit the limit, so a 3-minute recording is fine if you keep 12 s of it.
-- **Past the end:** an end after the media is clamped; a start after it is an error.
-- **Duplicates:** a slice is saved as `<file_unique_id>-<start ms>-<end ms>`, so different slices of one voice note are different sounds and the same slice twice is a duplicate. Whole uploads keep the plain id.
-- **Cutting:** only the slice is stored. The cut is done on the output with stream copy (no re-encode, so Opus stays Opus; WAV and FLAC slices become FLAC) and lands within about 40 ms. Cutting before the input instead made Opus 0.3 s too long and an MP4 with video 4 s too long.
-
-**When do leading times count?** A title can start with a number, so the rule is:
-
-| Text | Meaning |
+| | |
 |---|---|
-| `0:05 bruh`, `1:02:03 x`, `0:05-0:12 x` | times (a colon or a `a-b` range always counts) |
-| `5`, `12.5` (nothing else) | start time |
-| `5 12 bruh`, `5 0:12 x`, `5 - 12 x` | start and end |
-| `300 spartans #epic`, `5 minutes of silence`, `3.5 stars` | titles: a plain number followed by a word is not a time |
-| `1:5 title` | an error: a malformed colon time is never silently a title |
+| 🎙️ **Add anything** | Voice notes, audio files, videos. Caption them with a title and `#tags`. |
+| 🔎 **Find it anywhere** | Type `@BruhBoxBot` and a few words in any chat. Accents and case don't matter. |
+| ✂️ **Keep the good bit** | `0:05 0:12 bruh` keeps just those seconds. Works on forwarded voice notes too. |
+| 🎬 **Grab it from YouTube** | Send a link and a start time, and the bot cuts the clip for you. |
+| 👥 **One shared library** | Everyone adds, everyone uses. You can rename or delete only your own sounds. |
+| ⏳ **No waiting around** | Clips are processed in the background, with a live status message. |
 
-Two traps: a lone number such as `1917` is a start time, and after a start the next number is read as the end (`0:05 300 spartans` is a 0:05 to 5:00 span, which is too long). Write `0:05 0:12 300 spartans`.
+## Cheat sheet
 
-## Add a sound from YouTube
+Send these to [@BruhBoxBot](https://t.me/BruhBoxBot) in a private chat:
 
-Send the bot a private message with the link, a start time, and optionally an end time, title and `#tags`:
-
-```
-🎬 youtu.be/ID 1:23                          → 20 s from 1:23
-   youtu.be/ID 1:23 1:30 bruh moment #bruh   → just 1:23–1:30
-   youtu.be/ID?t=83                          → uses the link's own timestamp
-```
-
-- **Times** can be `83`, `1:23` or `1:02:03`, with optional decimals (`1:23.5`). After a colon, seconds and minutes take two digits and stay below 60, so `1:5` is rejected instead of guessed. `1:23-1:30`, `1:23 - 1:30` and `1:23 to 1:30` all work.
-- **No end time:** the clip is `MAX_CLIP_SECONDS` long (20 s by default), or shorter if the video ends first.
-- **Start in the link:** `?t=83`, `?t=1m23s`, `&start=83` and `#t=83` work. A time typed after the link overrides the link's own `t=`.
-- **Links:** `youtu.be`, `youtube.com/watch`, `/shorts/`, `/embed/`, `/live/`, `m.` and `music.` hosts, with or without `https://`. Playlist parameters are ignored: it's always one video.
-- **Limit:** a span longer than `MAX_CLIP_SECONDS` is refused with a message that names the limit. The real length is checked again after downloading.
-- **Duplicates:** the same video, start and end is saved once (`yt-<id>-<start ms>-<end ms>`). Without a title, the video's own title is used.
-- When a link can't be used the bot replies with this same how-to, and it is in `/help`.
-
-How it works: the bot extracts the 11-character video ID, validates it, and builds `https://www.youtube.com/watch?v=<id>` itself. **No text from the message ever reaches yt-dlp** except that ID and the numeric times. yt-dlp downloads only the requested section (`--download-sections`, with `--force-keyframes-at-cuts` so the cut is accurate), then the usual pipeline runs: probe, keep the original, convert to a voice message.
-
-**Copyright.** Anyone who can message the bot can make it fetch audio from YouTube, so the **operator is responsible** for what the bot stores and shares. Clips are capped at a few seconds, which suits memes, but that isn't a licence. YouTube's terms also restrict downloading. Keep the bot for people you trust, use `/delete` (or `ADMIN_ID`) to remove anything that shouldn't be there, and don't expose it to the public if that worries you.
-
-### Keeping yt-dlp up to date
-
-YouTube changes often and yt-dlp releases fixes within days, so **an old yt-dlp stops working**. The bot then replies with the generic error and logs `yt-dlp failed: ...`. To bump it:
-
-1. Find the latest tag on <https://github.com/yt-dlp/yt-dlp/releases> (for example `2026.12.06`).
-2. Change `ARG YTDLP_VERSION=` in the `Dockerfile` and rebuild (`docker compose build --pull`, or merge and let CI publish). The build downloads that release's `SHA2-256SUMS` and refuses a binary that doesn't match.
-3. Check it: `docker run --rm --entrypoint /usr/local/bin/yt-dlp <image> --version`.
-
-Running without Docker: install yt-dlp yourself (`brew install yt-dlp`, `pipx install yt-dlp`), keep it current (`brew upgrade yt-dlp`) and install a JavaScript runtime that yt-dlp supports (Deno, Node 22+, QuickJS or Bun; see the [yt-dlp EJS page](https://github.com/yt-dlp/yt-dlp/wiki/EJS)). Point `YTDLP_PATH` at the binary if it isn't on your `PATH`. To try the real download: `cargo test -- --ignored`.
-
-## How it works
-
-```
-you ──file──▶ handler ──spawn──▶ background job (max MAX_JOBS at once, rest queue)
-                │                  ⬇️ download from Telegram
-                │                  🎛️ ffprobe + keep original audio (copy, or FLAC for WAV)
-                │                  🎛️ ffmpeg → OGG/Opus voice
-                │                  📤 send as voice → Telegram file_id
-                │                  💾 SQLite row + data/originals/<id>.mka
-                └─ replies right away; a status message is edited as the job progresses
-
-@bot query ──▶ inline handler ──▶ SQLite search ──▶ cached voices (Telegram hosts them)
+```text
+bruh moment #bruh #classic       ← caption on a voice note, audio or video
+0:05 0:12 bruh moment #bruh      ← caption: keep only 0:05 to 0:12
+youtu.be/ID 1:23 bruh #bruh      ← YouTube: 20 s from 1:23
+youtu.be/ID 1:23 1:30            ← YouTube: just 1:23 to 1:30
 ```
 
-- **Storage.** Telegram serves the voice files by `file_id`. That ID only works for this bot, and Telegram doesn't promise it lasts forever, so the bot also keeps the **original audio** on disk. Original audio is stream-copied with no re-encode, video is dropped, and uncompressed WAV is turned into lossless FLAC. A storage budget (`STORAGE_LIMIT_MB`) caps it all. Crossing `STORAGE_WARN_MB` sends you one message through another bot (for example a NAS bot).
-- **Live status.** Each job edits one status message. If you've written something since that message was posted, the bot posts a new status at the bottom and deletes the old one.
+Then, in any chat: **`@BruhBoxBot bruh`** and tap a result.
 
-## Code map
-
-| File | What it does |
+| Command | |
 |---|---|
-| `src/main.rs` | Startup, shared state, routing |
-| `src/bot.rs` | Telegram handlers + pure helpers (what's in a message, prechecks, paging) |
-| `src/commands.rs` | `/start /help /mine /rename /delete /storage` |
-| `src/jobs.rs` | Background pipeline and queue |
-| `src/media.rs` | ffmpeg/ffprobe wrappers |
-| `src/youtube.rs` | YouTube message parsing + yt-dlp download |
-| `src/db.rs` + `migrations/` | SQLite (sqlx), search |
-| `src/text.rs` | Caption parsing, accent-insensitive search text |
-| `src/storage.rs` | Storage budget + NAS-bot warning |
-| `src/status.rs` | Live status messages |
-| `src/config.rs` | Settings from env vars |
+| `/mine` | Your sounds |
+| `/rename 12 new title #tags` | Rename one of yours (or reply to its "Saved" message) |
+| `/delete 12` | Delete one of yours |
+| `/storage` | How full the library is |
 
-## Run it locally
+Clips can be up to 20 seconds. Every rule and edge case is in the
+**[user guide](docs/USAGE.md)**.
 
-Needs Rust, `ffmpeg` and `ffprobe`. For YouTube imports also `yt-dlp` and a JS runtime (see above).
+## Docs
 
-1. Create the bot in @BotFather (see `docs/botfather.md`) and **enable inline mode** (`/setinline`).
-2. `cp .env.example .env`, then put the token in `TELOXIDE_TOKEN`. `.env` is git-ignored, so never commit it.
-3. `cargo run`
+| | |
+|---|---|
+| 📖 [User guide](docs/USAGE.md) | Everything the bot understands: captions, trimming, YouTube, limits |
+| 🛠️ [Development](docs/DEVELOPMENT.md) | How it works, running it locally, configuration, tests |
+| 🚀 [Deploying](docs/DEPLOY.md) | The self-hosted setup: GitHub runner, secrets, rollback |
+| 🤖 [BotFather setup](docs/botfather.md) | Name, description, commands and avatar for the bot |
 
-## Run it with Docker (locally)
+## Run your own
+
+Want your own copy, with its own library? Create a bot with
+[@BotFather](https://t.me/BotFather), turn on inline mode (`/setinline`), then:
 
 ```bash
-mkdir -p data && chown 99:100 data   # the bot runs as 99:100 and must own its data folder
+cp .env.example .env                  # put the token in TELOXIDE_TOKEN
+mkdir -p data && chown 99:100 data    # the bot runs as 99:100
 docker compose up -d --build
 ```
 
-`compose.yaml` limits the container to 2 CPUs and 512 MB of RAM, runs it as `99:100` (Unraid's `nobody:users`), and stores everything in `./data`. CI publishes `ghcr.io/fedeparg/sound-meme-bot:<sha>` (and `:latest`) for every commit on `main`; the NAS deploys it automatically (next section).
+Without Docker you'll need Rust, ffmpeg and yt-dlp: see
+[Development](docs/DEVELOPMENT.md#run-it-locally).
 
-The image is a multi-stage build. Dependencies are compiled in their own cached layer. ffmpeg comes as prebuilt static binaries (not compiled), and the runtime is distroless: no shell, just glibc and CA certificates.
+Whoever runs the bot is responsible for the sounds it stores, including clips
+from YouTube: see the [note for operators](docs/USAGE.md#a-note-for-whoever-runs-the-bot).
 
-YouTube support adds two prebuilt binaries (about 41 MB in total): the official standalone `yt-dlp_linux` (`_aarch64` on arm64), checked against the release's `SHA2-256SUMS`, and a **QuickJS-NG** JavaScript engine (~2.5 MB). Since late 2025 yt-dlp must run JavaScript to get YouTube audio. Its default runtime, Deno, is about 130 MB; QuickJS-NG does the job in a single static file, selected by `/etc/yt-dlp.conf`. The standalone yt-dlp needs a writable `/tmp` (distroless has one) and nothing else; its cache goes to `/data/.cache`. Don't run the container with a read-only `/tmp`.
+---
 
-## Deploying and where the token lives
-
-Production runs on the NAS. A self-hosted GitHub runner deploys every commit
-merged to `main` once CI passes, pulling the exact image CI tested. The bot token
-and the other settings live in GitHub, in a `production` **environment** that only
-`main` can use. They're never in git or in the (public) image. Full setup,
-including the safety rules for a runner on a public repo: [docs/DEPLOY.md](docs/DEPLOY.md).
-
-- **Mac (development):** use a **separate test bot** (a second `/newbot` in BotFather) in your local `.env`. Two copies of the bot running with the same token kick each other off Telegram's update stream.
-- **Leaked token:** `/revoke` in BotFather, then update the `TELOXIDE_TOKEN` secret and re-run the deploy.
-
-## Configuration
-
-| Variable | Default | Meaning |
-|---|---|---|
-| `TELOXIDE_TOKEN` | required | Bot token from @BotFather |
-| `DATA_DIR` | `./data` | SQLite DB, originals, scratch space |
-| `STORAGE_LIMIT_MB` | `1024` | Refuse new sounds past this |
-| `STORAGE_WARN_MB` | `800` | Notify once when crossed |
-| `NOTIFY_BOT_TOKEN`, `NOTIFY_CHAT_ID` | unset | Bot + chat used for the warning |
-| `ADMIN_ID` | unset | Telegram user ID that can rename/delete anything |
-| `MAX_CLIP_SECONDS` | `20` | Longest clip accepted (uploads and YouTube) |
-| `YTDLP_PATH` | `yt-dlp` | The yt-dlp program for YouTube imports |
-| `MAX_JOBS` | `2` | Parallel downloads/conversions; the rest queue |
-| `RUST_LOG` | `info` | Log level |
-
-## Tests (and how Rust does them)
-
-```bash
-cargo test                      # everything
-cargo test db::                 # only tests whose path contains "db::"
-cargo test -- --nocapture       # show println! output
-```
-
-In Rust, unit tests live **in the same file** as the code, in a module at the bottom:
-
-```rust
-#[cfg(test)]          // compiled only for `cargo test`, never into the real binary
-mod tests {
-    use super::*;     // the tests can see the module's private functions too
-
-    #[test]
-    fn only_tags_becomes_title() {
-        let l = parse_labels("#wow #epic").unwrap();
-        assert_eq!(l.title, "wow epic");
-    }
-
-    #[tokio::test]    // same, but for async code
-    async fn search_matches_accents() { /* ... */ }
-}
-```
-
-`assert!`, `assert_eq!` and `assert_ne!` fail the test with a readable diff. A test that panics fails. Tests run in parallel by default, so they must not share state. That's why DB tests each use a fresh in-memory SQLite and media tests each use their own temp dir.
-
-What's covered:
-
-- **Pure logic:** caption parsing, search normalization, storage math, paging, permissions, command parsing, status freshness.
-- **The DB:** real SQLite in memory with the real migrations.
-- **ffmpeg:** real runs on tones that ffmpeg generates itself, so there are no test files in the repo.
-- **Telegram messages:** built from JSON, the same way real updates are parsed.
-
-Talking to Telegram itself (sending, editing) isn't unit-tested. That part is kept thin on purpose.
-
-CI (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` on every PR, and builds the Docker image.
+<p align="center"><sub>Written in Rust, for fun and for learning.</sub></p>

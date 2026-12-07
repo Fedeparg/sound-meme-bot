@@ -7,6 +7,7 @@ mod media;
 mod status;
 mod storage;
 mod text;
+mod usage;
 mod youtube;
 
 use std::{sync::Arc, time::Duration};
@@ -15,6 +16,13 @@ use anyhow::Context;
 use teloxide::{prelude::*, utils::command::BotCommands};
 
 use crate::{commands::Command, config::Config, jobs::Queue, status::ChatActivity};
+
+/// The bot as every handler and job sees it: requests go through teloxide's
+/// `Throttle`, which spaces them out to Telegram's rate limits (about one
+/// message per second per chat) and waits and retries when Telegram answers
+/// "too many requests". Without it, dropping 40 files on the bot at once
+/// makes 40 "Got it" messages in a second, and some of them fail.
+pub type TgBot = teloxide::adaptors::Throttle<Bot>;
 
 /// Everything handlers need, cloned into each one. Each field is cheap to
 /// clone: the pool and the `Arc`s are just reference-counted pointers.
@@ -26,6 +34,8 @@ pub struct AppState {
     pub activity: ChatActivity,
     /// Serializes "check budget + store file + insert row".
     pub save_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The popular sounds, recomputed hourly in the background.
+    pub popular: usage::Popular,
 }
 
 #[tokio::main]
@@ -55,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
         cfg: Arc::new(cfg),
         activity: ChatActivity::default(),
         save_lock: Arc::default(),
+        popular: usage::Popular::default(),
     };
 
     // teloxide's default client gives every request 17 s in total, including
@@ -62,13 +73,19 @@ async fn main() -> anyhow::Result<()> {
     let client = teloxide::net::default_reqwest_settings()
         .timeout(Duration::from_secs(120))
         .build()?;
-    let bot = Bot::with_client(token, client);
+    // `throttle` spawns its worker task, so it needs the tokio runtime (we're in it).
+    let bot: TgBot =
+        Bot::with_client(token, client).throttle(teloxide::adaptors::throttle::Limits::default());
     bot.set_my_commands(Command::bot_commands()).await?;
+    usage::spawn_hourly_jobs(state.pool.clone(), state.popular.clone());
     log::info!("Starting @{}", bot.get_me().await?.username());
 
     // Routing: inline queries anywhere; messages only in private chats with the bot.
     let handler = dptree::entry()
         .branch(Update::filter_inline_query().endpoint(bot::on_inline))
+        // Which result someone picked. Telegram only sends these with
+        // BotFather's /setinlinefeedback turned on (see docs/botfather.md).
+        .branch(Update::filter_chosen_inline_result().endpoint(bot::on_chosen))
         .branch(
             Update::filter_message()
                 .filter(|m: Message| m.chat.is_private())

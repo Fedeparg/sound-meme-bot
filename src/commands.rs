@@ -22,6 +22,8 @@ pub enum Command {
     Delete(String),
     #[command(description = "how much storage is used")]
     Storage,
+    #[command(description = "usage numbers (admin only)")]
+    Stats,
 }
 
 #[cfg(test)]
@@ -67,7 +69,9 @@ mod tests {
             .into_iter()
             .map(|c| c.command)
             .collect();
-        for c in ["/start", "/help", "/mine", "/rename", "/delete", "/storage"] {
+        for c in [
+            "/start", "/help", "/mine", "/rename", "/delete", "/storage", "/stats",
+        ] {
             assert!(names.iter().any(|n| n == c), "{c} missing from {names:?}");
         }
     }
