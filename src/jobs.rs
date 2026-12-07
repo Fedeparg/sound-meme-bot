@@ -29,7 +29,7 @@ use crate::{
     status::{Status, reply_params},
     storage,
     text::{self, Labels},
-    youtube,
+    youtube::{self, Span},
 };
 
 /// An error whose message is meant for the user ("too long", "storage full").
@@ -123,6 +123,8 @@ pub enum Source {
         file_id: FileId,
         /// Voice messages are already OGG/Opus: reuse them instead of re-encoding.
         is_voice: bool,
+        /// Keep only this part (from a caption or reply with times).
+        span: Option<Span>,
     },
     /// Part of a YouTube video, fetched with yt-dlp.
     YouTube(youtube::Clip),
@@ -213,18 +215,20 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
         log::info!("probe failed: {e:#}");
         user_err("I couldn't find any audio in that file.")
     })?;
-    if media::too_long(probe.duration_secs, cfg.max_clip_seconds) {
-        let advice = match job.source {
-            Source::Telegram { .. } => "Trim it and send it again.",
-            Source::YouTube(_) => "Pick a shorter part of the video.",
-        };
-        return Err(user_err(format!(
-            "That's {:.0} s long; the limit is {} s. {advice}",
-            probe.duration_secs, cfg.max_clip_seconds
-        )));
-    }
+    // Only part of a Telegram file was asked for? Then it's the slice that
+    // must fit the limit, not the whole file.
+    let span = match &job.source {
+        Source::Telegram { span, .. } => *span,
+        Source::YouTube(_) => None,
+    };
+    let advice = match job.source {
+        Source::Telegram { .. } => "Trim it and send it again.",
+        Source::YouTube(_) => "Pick a shorter part of the video.",
+    };
+    let (cut, duration_secs) =
+        plan_cut(span, probe.duration_secs, cfg.max_clip_seconds, advice).map_err(user_err)?;
     let original = work.path().join("original.mka");
-    media::extract_original(&input, &original, &probe.audio_codec).await?;
+    media::extract_original(&input, &original, &probe.audio_codec, cut).await?;
     let original_bytes = tokio::fs::metadata(&original).await?.len();
 
     // (Next feature: compute the acoustic fingerprint here and check for near-duplicates.)
@@ -245,6 +249,7 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
         Source::Telegram {
             file_id,
             is_voice: true,
+            span: None, // a slice is new audio: it can't reuse the voice's file_id
         } => InputFile::file_id(file_id.clone()),
         _ => {
             status.set("🎛️ Converting to a voice message…").await;
@@ -278,7 +283,7 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
         job,
         &original,
         original_bytes,
-        probe.duration_secs,
+        duration_secs,
         &labels,
         voice,
     )
@@ -385,6 +390,41 @@ fn already_saved(existing: &db::Sound) -> anyhow::Error {
     ))
 }
 
+/// Decide what to keep of a file that is `media_secs` long: the cut to make
+/// (if any) and how long the result will be. Errors are user-facing text.
+///
+/// - times given: the start must fall inside the file (the end is clamped
+///   by ffmpeg, and the span was checked against the limit when parsing);
+/// - no times: the whole file must fit the limit.
+fn plan_cut(
+    span: Option<Span>,
+    media_secs: f64,
+    max_clip_seconds: u32,
+    advice: &str,
+) -> Result<(Option<media::Cut>, f64), String> {
+    let Some(span) = span else {
+        if media::too_long(media_secs, max_clip_seconds) {
+            return Err(format!(
+                "That's {media_secs:.0} s long; the limit is {max_clip_seconds} s. {advice}"
+            ));
+        }
+        return Ok((None, media_secs));
+    };
+    let start = span.start_ms as f64 / 1000.0;
+    let end = (span.end_ms as f64 / 1000.0).min(media_secs);
+    // Less than a tenth of a second left is no clip at all.
+    if end - start < 0.1 {
+        return Err(format!(
+            "That only lasts {media_secs:.1} s, so starting at {start:.1} s is too late. Pick a start inside it."
+        ));
+    }
+    let cut = media::Cut {
+        start_secs: start,
+        length_secs: end - start,
+    };
+    Ok((Some(cut), end - start))
+}
+
 /// Status text while waiting for a free processing slot.
 pub fn queued_text(waiting_ahead: usize) -> String {
     match waiting_ahead {
@@ -477,6 +517,52 @@ mod tests {
         // Slots are dropped inside each thread right away, so every reserve succeeds.
         assert!(handles.into_iter().all(|h| h.join().unwrap()));
         assert_eq!(q.in_flight(UserId(0)), 0);
+    }
+
+    fn span(start_ms: u32, end_ms: u32) -> Option<Span> {
+        Some(Span { start_ms, end_ms })
+    }
+
+    #[test]
+    fn no_times_keeps_the_whole_file_if_it_fits() {
+        assert_eq!(plan_cut(None, 12.0, 20, "x"), Ok((None, 12.0)));
+        assert_eq!(
+            plan_cut(None, 20.5, 20, "x"),
+            Ok((None, 20.5)),
+            "half a second of slack"
+        );
+        let err = plan_cut(None, 45.0, 20, "Trim it.").unwrap_err();
+        assert!(err.contains("45 s") && err.contains("limit is 20 s") && err.contains("Trim it."));
+    }
+
+    #[test]
+    fn a_slice_of_a_long_file_is_fine() {
+        let (cut, secs) = plan_cut(span(12_000, 20_000), 180.0, 20, "x").unwrap();
+        assert_eq!(secs, 8.0);
+        assert_eq!(
+            cut,
+            Some(media::Cut {
+                start_secs: 12.0,
+                length_secs: 8.0
+            })
+        );
+    }
+
+    #[test]
+    fn the_end_is_clamped_to_the_media() {
+        let (cut, secs) = plan_cut(span(8_000, 28_000), 10.0, 20, "x").unwrap();
+        assert!((secs - 2.0).abs() < 1e-9);
+        assert!((cut.unwrap().length_secs - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_start_past_the_end_is_a_friendly_error() {
+        for start in [10_000, 10_050, 30_000] {
+            let err = plan_cut(span(start, start + 5_000), 10.0, 20, "x").unwrap_err();
+            assert!(err.contains("only lasts 10.0 s"), "{err}");
+            assert!(err.contains("Pick a start inside it"));
+        }
+        assert!(plan_cut(span(9_000, 10_000), 10.0, 20, "x").is_ok());
     }
 
     #[test]

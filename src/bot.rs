@@ -18,7 +18,7 @@ use crate::{
     status::reply_params,
     storage,
     text::{self, parse_labels},
-    youtube,
+    youtube::{self, ClipError, Span},
 };
 
 pub type HandlerResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -107,26 +107,41 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
         return Ok(());
     };
 
-    // 1. A file with audio in it: check it, then process it in the background.
-    if let Some(media) = media_of(&msg) {
-        if let Err(why) = precheck(&media, state.cfg.max_clip_seconds) {
+    let max = state.cfg.max_clip_seconds;
+
+    // 1. A file with audio in it, or a reply to one (a forward the user wants to
+    //    trim or title): check it, then process it in the background.
+    if let Some(found) = upload_in(&msg, me.id, max) {
+        let reply_error = |why: String| {
             bot.send_message(msg.chat.id, format!("❌ {why}"))
                 .reply_parameters(reply_params(msg.id))
-                .await?;
+        };
+        let upload = match found {
+            Ok(upload) => upload,
+            Err(problem) => {
+                // The problem already carries the how-to.
+                bot.send_message(msg.chat.id, problem.reply(max))
+                    .reply_parameters(reply_params(msg.id))
+                    .await?;
+                return Ok(());
+            }
+        };
+        if let Err(why) = precheck(&upload.media, upload.span, max) {
+            reply_error(why).await?;
             return Ok(());
         }
-        let labels = msg.caption().and_then(parse_labels);
         let job = Job {
             chat: msg.chat.id,
             user,
             message: msg.id,
+            source_unique_id: upload.unique_id(),
             source: Source::Telegram {
-                file_id: media.file_id,
-                is_voice: media.is_voice,
+                file_id: upload.media.file_id,
+                is_voice: upload.media.is_voice,
+                span: upload.span,
             },
-            source_unique_id: media.unique_id,
-            labels,
-            fallback_title: media.fallback_title,
+            labels: parse_labels(&upload.text),
+            fallback_title: upload.media.fallback_title,
         };
         return enqueue(bot, state, job).await;
     }
@@ -148,7 +163,6 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
     }
 
     // 3. A YouTube link with times.
-    let max = state.cfg.max_clip_seconds;
     if let Some(parsed) = msg.text().and_then(|t| youtube::parse_message(t, max)) {
         match parsed {
             Ok(request) => {
@@ -303,19 +317,86 @@ pub fn media_of(msg: &Message) -> Option<Media> {
     None
 }
 
+/// What to do with a message that carries (or replies to) audio.
+#[derive(Debug, PartialEq)]
+pub struct Upload {
+    pub media: Media,
+    /// The part to keep, if the text started with times.
+    pub span: Option<Span>,
+    /// Title and `#tags` (what's left of the text after the times).
+    pub text: String,
+}
+
+impl Upload {
+    /// Duplicate-detection key. A whole upload keeps Telegram's plain
+    /// `file_unique_id`; a slice adds its times, so two different slices of one
+    /// voice note are different sounds and the same slice twice is a duplicate.
+    /// Telegram's id is URL-safe base64 and the rest is digits and `-`, so it
+    /// is a safe file name (`originals/<id>.mka`).
+    pub fn unique_id(&self) -> String {
+        match self.span {
+            None => self.media.unique_id.clone(),
+            Some(span) => format!("{}-{}-{}", self.media.unique_id, span.start_ms, span.end_ms),
+        }
+    }
+}
+
+/// Find the audio a message wants added, and the times and labels with it:
+///
+/// 1. the message has audio itself: the times come from its caption;
+/// 2. the message is a text reply to someone else's audio (a forward: Telegram
+///    can't add a caption when forwarding): the times come from the reply's
+///    text and the audio from `reply_to_message`, so nothing needs storing.
+///
+/// Replies to the bot's own messages are not uploads (they rename), and text
+/// containing a YouTube link goes to the YouTube path instead.
+/// `None`: nothing to upload here.
+pub fn upload_in(
+    msg: &Message,
+    me: UserId,
+    max_clip_seconds: u32,
+) -> Option<Result<Upload, ClipError>> {
+    let (media, text) = match media_of(msg) {
+        Some(media) => (media, msg.caption().unwrap_or("")),
+        None => {
+            let text = msg.text()?;
+            let replied = msg.reply_to_message()?;
+            if replied.from.as_ref().is_some_and(|u| u.id == me)
+                || youtube::parse_message(text, max_clip_seconds).is_some()
+            {
+                return None;
+            }
+            (media_of(replied)?, text)
+        }
+    };
+    Some(
+        youtube::parse_upload_text(text, max_clip_seconds).map(|(span, text)| Upload {
+            media,
+            span,
+            text,
+        }),
+    )
+}
+
 /// Reject what we can before downloading anything.
-pub fn precheck(media: &Media, max_clip_seconds: u32) -> Result<(), String> {
+///
+/// With times, the span was already checked against the limit when parsing, so
+/// the file's own length doesn't matter (a 3-minute recording is fine if you
+/// keep 12 s of it). Where the start falls inside the file is checked after
+/// ffprobe, because Telegram rounds durations and documents have none.
+pub fn precheck(media: &Media, span: Option<Span>, max_clip_seconds: u32) -> Result<(), String> {
     if media.size > MAX_DOWNLOAD_BYTES {
         return Err(
             "That file is over 20 MB, which is more than Telegram lets bots download.".into(),
         );
     }
-    if let Some(d) = media
-        .duration
-        .filter(|&d| crate::media::too_long(d as f64, max_clip_seconds))
+    if span.is_none()
+        && let Some(d) = media
+            .duration
+            .filter(|&d| crate::media::too_long(d as f64, max_clip_seconds))
     {
         return Err(format!(
-            "That's {d} s long; the limit is {max_clip_seconds} s. Trim it and send it again."
+            "That's {d} s; sounds are max {max_clip_seconds} s. Reply to your voice note with the part you want, e.g. 0:12 or 0:12 0:20 title #tags."
         ));
     }
     Ok(())
@@ -481,15 +562,301 @@ mod tests {
     #[test]
     fn precheck_limits() {
         assert!(
-            precheck(&media(MAX_DOWNLOAD_BYTES, Some(120)), 120).is_ok(),
+            precheck(&media(MAX_DOWNLOAD_BYTES, Some(120)), None, 120).is_ok(),
             "exactly at limits"
         );
-        assert!(precheck(&media(MAX_DOWNLOAD_BYTES + 1, Some(1)), 120).is_err());
-        assert!(precheck(&media(1, Some(121)), 120).is_err());
+        assert!(precheck(&media(MAX_DOWNLOAD_BYTES + 1, Some(1)), None, 120).is_err());
+        assert!(precheck(&media(1, Some(121)), None, 120).is_err());
         assert!(
-            precheck(&media(1, None), 120).is_ok(),
+            precheck(&media(1, None), None, 120).is_ok(),
             "unknown duration is checked later by ffprobe"
         );
+    }
+
+    #[test]
+    fn too_long_without_times_gets_a_hint_with_the_configured_limit() {
+        let why = precheck(&media(1, Some(45)), None, 20).unwrap_err();
+        assert!(why.contains("45 s"), "{why}");
+        assert!(why.contains("max 20 s"), "{why}");
+        assert!(why.contains("Reply to your voice note"), "{why}");
+        assert!(why.contains("0:12 0:20 title #tags"), "{why}");
+        assert!(
+            precheck(&media(1, Some(45)), None, 8)
+                .unwrap_err()
+                .contains("max 8 s")
+        );
+    }
+
+    #[test]
+    fn precheck_with_times_ignores_the_files_length() {
+        let span = Some(Span {
+            start_ms: 12_000,
+            end_ms: 20_000,
+        });
+        assert!(precheck(&media(1, Some(600)), span, 20).is_ok());
+        assert!(
+            precheck(&media(1, Some(3)), span, 20).is_ok(),
+            "start vs length is checked after ffprobe"
+        );
+    }
+
+    #[test]
+    fn precheck_still_rejects_big_files_with_times() {
+        let span = Some(Span {
+            start_ms: 0,
+            end_ms: 1_000,
+        });
+        assert!(precheck(&media(MAX_DOWNLOAD_BYTES + 1, Some(5)), span, 20).is_err());
+    }
+
+    // ---- uploads: captions, replies and forwards ----
+
+    const ME: UserId = UserId(777);
+
+    fn voice_json(id: &str, duration: u32) -> serde_json::Value {
+        with(file(id), serde_json::json!({ "duration": duration }))
+    }
+
+    /// A message from the bot itself (id 777).
+    fn from_bot(extra: serde_json::Value) -> serde_json::Value {
+        with(
+            serde_json::json!({
+                "message_id": 5, "date": 0,
+                "chat": { "id": 1, "type": "private", "first_name": "A" },
+                "from": { "id": 777, "is_bot": true, "first_name": "Bot", "username": "bot" },
+            }),
+            extra,
+        )
+    }
+
+    /// A message from the user (id 1).
+    fn from_user(extra: serde_json::Value) -> serde_json::Value {
+        with(
+            serde_json::json!({
+                "message_id": 4, "date": 0,
+                "chat": { "id": 1, "type": "private", "first_name": "A" },
+                "from": { "id": 1, "is_bot": false, "first_name": "A" },
+            }),
+            extra,
+        )
+    }
+
+    fn upload(m: &Message) -> Upload {
+        upload_in(m, ME, 20).expect("an upload").expect("valid")
+    }
+
+    fn span(start_ms: u32, end_ms: u32) -> Option<Span> {
+        Some(Span { start_ms, end_ms })
+    }
+
+    #[test]
+    fn caption_without_times_is_a_whole_upload() {
+        let m = message(serde_json::json!({
+            "voice": voice_json("v", 5), "caption": "bruh moment #bruh" }));
+        let u = upload(&m);
+        assert_eq!(u.span, None);
+        assert_eq!(u.text, "bruh moment #bruh");
+        assert_eq!(u.unique_id(), "v");
+    }
+
+    #[test]
+    fn caption_with_times_trims() {
+        let m = message(serde_json::json!({
+            "voice": voice_json("v", 60), "caption": "0:05 0:12 bruh moment #bruh" }));
+        let u = upload(&m);
+        assert_eq!(u.span, span(5_000, 12_000));
+        assert_eq!(u.text, "bruh moment #bruh");
+        assert_eq!(u.unique_id(), "v-5000-12000");
+    }
+
+    #[test]
+    fn caption_title_starting_with_a_number_is_not_trimmed() {
+        let m = message(serde_json::json!({
+            "audio": voice_json("a", 5), "caption": "300 spartans #epic" }));
+        let u = upload(&m);
+        assert_eq!(u.span, None);
+        assert_eq!(u.text, "300 spartans #epic");
+    }
+
+    #[test]
+    fn no_caption_is_a_whole_upload_with_no_text() {
+        let m = message(serde_json::json!({ "voice": voice_json("v", 5) }));
+        let u = upload(&m);
+        assert_eq!((u.span, u.text.as_str()), (None, ""));
+    }
+
+    #[test]
+    fn bad_times_in_a_caption_are_reported() {
+        let m = message(serde_json::json!({
+            "voice": voice_json("v", 5), "caption": "1:5 title" }));
+        assert!(matches!(
+            upload_in(&m, ME, 20).unwrap(),
+            Err(ClipError::BadTime(_))
+        ));
+        let m = message(serde_json::json!({
+            "voice": voice_json("v", 99), "caption": "0:00 1:00" }));
+        assert!(matches!(
+            upload_in(&m, ME, 20).unwrap(),
+            Err(ClipError::TooLong { .. })
+        ));
+    }
+
+    #[test]
+    fn replying_to_a_forwarded_voice_with_times_trims_it() {
+        let m = message(serde_json::json!({
+            "text": "0:05 0:12 bruh #bruh",
+            "reply_to_message": from_user(serde_json::json!({
+                "voice": voice_json("fwd", 60), "forward_origin": {
+                    "type": "user", "date": 0,
+                    "sender_user": { "id": 9, "is_bot": false, "first_name": "B" } } })),
+        }));
+        let u = upload(&m);
+        assert_eq!(u.media.unique_id, "fwd");
+        assert_eq!(u.media.file_id, FileId("fid-fwd".into()));
+        assert!(u.media.is_voice);
+        assert_eq!(u.span, span(5_000, 12_000));
+        assert_eq!(u.text, "bruh #bruh");
+        assert_eq!(u.unique_id(), "fwd-5000-12000");
+    }
+
+    #[test]
+    fn replying_with_only_a_start_keeps_the_maximum() {
+        let m = message(serde_json::json!({
+            "text": "0:05",
+            "reply_to_message": from_user(serde_json::json!({ "voice": voice_json("f", 60) })),
+        }));
+        assert_eq!(upload(&m).span, span(5_000, 25_000));
+    }
+
+    #[test]
+    fn replying_with_just_a_title_titles_the_whole_media() {
+        let m = message(serde_json::json!({
+            "text": "bruh #bruh",
+            "reply_to_message": from_user(serde_json::json!({ "voice": voice_json("f", 5) })),
+        }));
+        let u = upload(&m);
+        assert_eq!((u.span, u.text.as_str()), (None, "bruh #bruh"));
+        assert_eq!(u.unique_id(), "f");
+    }
+
+    #[test]
+    fn reply_to_audio_and_video_work_too() {
+        for field in ["audio", "video"] {
+            let mut inner = voice_json("m", 60);
+            inner.as_object_mut().unwrap().extend(
+                serde_json::json!({ "width": 1, "height": 1 })
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            let m = message(serde_json::json!({
+                "text": "0:05",
+                "reply_to_message": from_user(serde_json::json!({ field: inner })),
+            }));
+            assert_eq!(upload(&m).media.unique_id, "m", "{field}");
+        }
+    }
+
+    #[test]
+    fn replying_to_the_bots_own_message_is_not_an_upload() {
+        // The bot's "Saved as sound #N" voice: replying renames it instead.
+        let m = message(serde_json::json!({
+            "text": "new title",
+            "reply_to_message": from_bot(serde_json::json!({
+                "voice": voice_json("saved", 5),
+                "caption": "✅ Saved as sound #3: old" })),
+        }));
+        assert!(upload_in(&m, ME, 20).is_none());
+    }
+
+    #[test]
+    fn replying_to_a_message_without_media_falls_through() {
+        let m = message(serde_json::json!({
+            "text": "0:05",
+            "reply_to_message": from_user(serde_json::json!({ "text": "just words" })),
+        }));
+        assert!(upload_in(&m, ME, 20).is_none());
+        // and plain text without a reply
+        assert!(upload_in(&message(serde_json::json!({ "text": "0:05" })), ME, 20).is_none());
+    }
+
+    #[test]
+    fn a_youtube_link_in_a_reply_goes_to_the_youtube_path() {
+        let m = message(serde_json::json!({
+            "text": "youtu.be/dQw4w9WgXcQ 0:05",
+            "reply_to_message": from_user(serde_json::json!({ "voice": voice_json("f", 5) })),
+        }));
+        assert!(upload_in(&m, ME, 20).is_none());
+    }
+
+    #[test]
+    fn media_in_the_message_wins_over_media_in_the_reply() {
+        let m = message(serde_json::json!({
+            "voice": voice_json("new", 5), "caption": "0:01 0:02",
+            "reply_to_message": from_user(serde_json::json!({ "voice": voice_json("old", 5) })),
+        }));
+        assert_eq!(upload(&m).media.unique_id, "new");
+    }
+
+    #[test]
+    fn upload_limit_comes_from_the_argument() {
+        let m = message(serde_json::json!({
+            "voice": voice_json("v", 60), "caption": "0:00 0:30" }));
+        assert!(upload_in(&m, ME, 20).unwrap().is_err());
+        assert!(upload_in(&m, ME, 30).unwrap().is_ok());
+    }
+
+    // ---- unique ids ----
+
+    fn upload_with(unique: &str, span: Option<Span>) -> Upload {
+        Upload {
+            media: Media {
+                unique_id: unique.into(),
+                ..media(1, None)
+            },
+            span,
+            text: String::new(),
+        }
+    }
+
+    #[test]
+    fn whole_uploads_keep_the_plain_unique_id() {
+        assert_eq!(upload_with("AgADabc-_", None).unique_id(), "AgADabc-_");
+    }
+
+    #[test]
+    fn different_slices_are_different_sounds_and_the_same_slice_is_a_duplicate() {
+        let a = upload_with("AgADabc", span(5_000, 12_000)).unique_id();
+        let b = upload_with("AgADabc", span(5_000, 12_000)).unique_id();
+        let c = upload_with("AgADabc", span(6_000, 12_000)).unique_id();
+        let d = upload_with("AgADabc", span(5_000, 13_000)).unique_id();
+        let whole = upload_with("AgADabc", None).unique_id();
+        assert_eq!(a, b);
+        for other in [&c, &d, &whole] {
+            assert_ne!(&a, other);
+        }
+        assert_eq!(a, "AgADabc-5000-12000");
+    }
+
+    #[test]
+    fn slice_ids_are_filesystem_safe() {
+        let id = upload_with("AgADabc-_Z9", span(0, 86_400_000)).unique_id();
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "{id}"
+        );
+        let p = std::path::Path::new("/data/originals").join(format!("{id}.mka"));
+        assert_eq!(p.parent(), Some(std::path::Path::new("/data/originals")));
+    }
+
+    #[test]
+    fn same_slice_written_differently_has_the_same_id() {
+        let a =
+            message(serde_json::json!({ "voice": voice_json("v", 60), "caption": "0:05 0:12 x" }));
+        let b =
+            message(serde_json::json!({ "voice": voice_json("v", 60), "caption": "5-12.0 other" }));
+        assert_eq!(upload(&a).unique_id(), upload(&b).unique_id());
     }
 
     #[test]

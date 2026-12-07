@@ -1,5 +1,8 @@
 //! Import a clip from YouTube: parse the user's message, run `yt-dlp`.
 //!
+//! The time parsing here (`parse_time`, `parse_upload_text`) is also what
+//! trims uploaded voice notes, audio files and videos (see `bot.rs`).
+//!
 //! The message looks like `https://youtu.be/ID 1:23 1:30 bruh moment #bruh`:
 //! a link, a start time, an optional end time, then an optional title and tags.
 //! The start can also come from the link itself (`?t=83`).
@@ -108,14 +111,18 @@ impl ClipError {
     }
 }
 
-/// The friendly how-to, shared by /help and by every "I can't use that link" reply.
+/// The friendly how-to for every way of adding a sound, shared by /help and
+/// by every "I can't use that" reply.
 pub fn howto(max_clip_seconds: u32) -> String {
     format!(
-        "🎬 Add a sound from YouTube: send the link, a start time, and optionally an end time, title and #tags:
+        "🔊 How to add a sound:
+• Send or forward a voice note, audio file or video, with a title and #tags as the caption: bruh moment #bruh. If you forwarded it, reply to it with the title instead.
+• Keep only part of it by starting with times: 0:05 0:12 bruh moment #bruh (just a start, 0:05, keeps {max_clip_seconds} s).
+• From YouTube, send the link and times:
   youtu.be/ID 1:23 → {max_clip_seconds} s from 1:23
   youtu.be/ID 1:23 1:30 bruh moment #bruh → just 1:23–1:30
   youtu.be/ID?t=83 → uses the link's own timestamp
-Times can be 83, 1:23 or 1:02:03. Clips are at most {max_clip_seconds} s. A time after the link overrides the link's own ?t="
+Times can be 83, 1:23 or 1:02:03. Sounds are at most {max_clip_seconds} s. A time after a link overrides the link's own ?t="
     )
 }
 
@@ -145,28 +152,15 @@ pub fn parse_message(text: &str, max_clip_seconds: u32) -> Option<Result<Request
     };
 
     // Typed times win over the link's own ?t=.
-    let (start_ms, end_ms) = match (typed, link.start_ms) {
-        (Some((start, Some(end))), _) => (start, end),
-        (Some((start, None)), _) | (None, Some(start)) => {
-            // Saturating: a silly MAX_CLIP_SECONDS must not overflow.
-            (
-                start,
-                start.saturating_add(max_clip_seconds.saturating_mul(1000)),
-            )
-        }
+    let (start, end) = match (typed, link.start_ms) {
+        (Some((start, end)), _) => (start, end),
+        (None, Some(start)) => (start, None),
         (None, None) => return Some(Err(ClipError::MissingStart)),
     };
-    if end_ms <= start_ms {
-        return Some(Err(ClipError::EndNotAfterStart));
-    }
-    let secs = (end_ms - start_ms) as f64 / 1000.0;
-    // Same rule as for uploads (half a second of slack).
-    if media::too_long(secs, max_clip_seconds) {
-        return Some(Err(ClipError::TooLong {
-            secs,
-            max: max_clip_seconds,
-        }));
-    }
+    let Span { start_ms, end_ms } = match resolve_span(start, end, max_clip_seconds) {
+        Ok(span) => span,
+        Err(e) => return Some(Err(e)),
+    };
 
     // Title = words around the link and the times that we didn't use.
     let rest = tokens[..link_at]
@@ -183,6 +177,37 @@ pub fn parse_message(text: &str, max_clip_seconds: u32) -> Option<Result<Request
         },
         rest,
     }))
+}
+
+/// A start and end inside a media file or video, in milliseconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start_ms: u32,
+    pub end_ms: u32,
+}
+
+/// Fill in a missing end (`start + max`) and enforce the rules every kind of
+/// trimming shares: the end is after the start, and the span fits the limit.
+fn resolve_span(
+    start_ms: u32,
+    end_ms: Option<u32>,
+    max_clip_seconds: u32,
+) -> Result<Span, ClipError> {
+    // Saturating: a silly MAX_CLIP_SECONDS must not overflow.
+    let end_ms =
+        end_ms.unwrap_or_else(|| start_ms.saturating_add(max_clip_seconds.saturating_mul(1000)));
+    if end_ms <= start_ms {
+        return Err(ClipError::EndNotAfterStart);
+    }
+    let secs = (end_ms - start_ms) as f64 / 1000.0;
+    // Same rule as for uploads (half a second of slack).
+    if media::too_long(secs, max_clip_seconds) {
+        return Err(ClipError::TooLong {
+            secs,
+            max: max_clip_seconds,
+        });
+    }
+    Ok(Span { start_ms, end_ms })
 }
 
 /// What we learned from the link itself.
@@ -392,6 +417,97 @@ pub fn parse_time(s: &str) -> Option<u32> {
     };
     let ms = secs * 1000 + frac_ms;
     (ms <= MAX_TIME_MS).then_some(ms as u32)
+}
+
+// ---------------------------------------------------------------------------
+// Trimming uploads: times at the start of a caption or reply
+// ---------------------------------------------------------------------------
+
+/// Split an upload's caption (or a reply's text) into the part of the media to
+/// keep and the title/tags.
+///
+/// The rule for when the start of the text counts as times (a title may begin
+/// with a number, so this can't be as loose as after a YouTube link):
+///
+/// - a time with a colon (`0:05`, `1:02:03.5`) always counts;
+/// - a range in one word (`5-12`, `0:05-0:12`) counts;
+/// - a plain number (`5`, `12.5`) counts only when it is the whole text, or
+///   the next word is also a time (`5 12`, `5 0:12`, `5 - 12`).
+///
+/// So `0:05 bruh moment` and `5 12 bruh` trim, but `300 spartans #epic` and
+/// `5 minutes of silence` are just titles. After the start, an end time is
+/// read exactly as after a YouTube link. To title a clip with a leading number,
+/// put a word first or use the colon form: `0:05 300 spartans` reads 300 as
+/// the end time, so write `0:05 0:12 300 spartans`.
+///
+/// `Ok((None, text))`: no times, keep the whole media. A malformed colon time
+/// (`1:5`) is an error rather than a title, so a typo can't silently skip the cut.
+pub fn parse_upload_text(
+    text: &str,
+    max_clip_seconds: u32,
+) -> Result<(Option<Span>, String), ClipError> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    if !starts_with_times(&tokens) {
+        return Ok((None, tokens.join(" ")));
+    }
+    let (typed, used) = typed_times(&tokens)?;
+    let Some((start, end)) = typed else {
+        return Ok((None, tokens.join(" ")));
+    };
+    let span = resolve_span(start, end, max_clip_seconds)?;
+    Ok((Some(span), tokens[used..].join(" ")))
+}
+
+#[derive(PartialEq)]
+enum Word {
+    /// Has a colon, only digits and `:.,` otherwise: `0:05`, `1:2`.
+    Clock,
+    /// `5-12` or `0:05-0:12`: both sides made of digits and `:.,`.
+    Range,
+    /// `5`, `12.5`
+    Number,
+    Other,
+}
+
+fn classify(token: &str) -> Word {
+    let timey = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ','))
+    };
+    if let Some((a, b)) = split_range(token) {
+        return if timey(a) && timey(b) {
+            Word::Range
+        } else {
+            Word::Other
+        };
+    }
+    if timey(token) && token.contains(':') {
+        return Word::Clock;
+    }
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let is_number = match token.split_once(['.', ',']) {
+        Some((whole, frac)) => is_digits(whole) && is_digits(frac),
+        None => is_digits(token),
+    };
+    if is_number { Word::Number } else { Word::Other }
+}
+
+fn starts_with_times(tokens: &[&str]) -> bool {
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    match classify(first) {
+        Word::Clock | Word::Range => true,
+        Word::Other => false,
+        Word::Number => match tokens.get(1) {
+            None => true,
+            Some(next) if is_separator(next) => tokens
+                .get(2)
+                .is_some_and(|t| matches!(classify(t), Word::Clock | Word::Number)),
+            Some(next) => matches!(classify(next), Word::Clock | Word::Number),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1243,16 +1359,20 @@ mod tests {
         let h = howto(7);
         assert!(h.contains("7 s from 1:23"));
         assert!(h.contains("at most 7 s"));
+        assert!(h.contains("keeps 7 s"));
         assert!(!h.contains("20 s"));
     }
 
     #[test]
-    fn howto_has_examples_and_the_override_rule() {
+    fn howto_covers_uploads_forwards_and_youtube() {
         let h = howto(20);
         assert!(h.contains("youtu.be/ID 1:23 1:30"));
         assert!(h.contains("?t=83"));
         assert!(h.contains("83, 1:23 or 1:02:03"));
         assert!(h.contains("overrides"));
+        assert!(h.contains("forward"));
+        assert!(h.contains("reply to it"));
+        assert!(h.contains("0:05 0:12 bruh moment #bruh"));
     }
 
     #[test]
@@ -1549,5 +1669,161 @@ mod tests {
             .unwrap();
         let probe = media::probe(&got.path).await.unwrap();
         assert!(probe.duration_secs < 5.0, "{probe:?}");
+    }
+
+    // ---- parse_upload_text: times at the start of a caption or reply ----
+
+    fn upload(text: &str) -> (Option<(u32, u32)>, String) {
+        let (span, rest) =
+            parse_upload_text(text, MAX).unwrap_or_else(|e| panic!("{text:?}: {e:?}"));
+        (span.map(|s| (s.start_ms, s.end_ms)), rest)
+    }
+
+    #[test]
+    fn upload_text_with_start_and_end() {
+        assert_eq!(
+            upload("0:05 0:12 bruh moment #bruh"),
+            (Some((5_000, 12_000)), "bruh moment #bruh".into())
+        );
+        assert_eq!(upload("5 12 bruh"), (Some((5_000, 12_000)), "bruh".into()));
+        assert_eq!(upload("0:05-0:12 x"), (Some((5_000, 12_000)), "x".into()));
+        assert_eq!(upload("5-12"), (Some((5_000, 12_000)), "".into()));
+        assert_eq!(upload("5 - 12 x"), (Some((5_000, 12_000)), "x".into()));
+        assert_eq!(upload("5 to 12 x"), (Some((5_000, 12_000)), "x".into()));
+        assert_eq!(
+            upload("1:02:03.5 1:02:09"),
+            (Some((3_723_500, 3_729_000)), "".into())
+        );
+    }
+
+    #[test]
+    fn upload_text_with_only_a_start_keeps_the_maximum() {
+        assert_eq!(upload("0:05"), (Some((5_000, 25_000)), "".into()));
+        assert_eq!(upload("5"), (Some((5_000, 25_000)), "".into()));
+        assert_eq!(upload("12.5"), (Some((12_500, 32_500)), "".into()));
+        assert_eq!(
+            upload("0:05 bruh moment #bruh"),
+            (Some((5_000, 25_000)), "bruh moment #bruh".into())
+        );
+        let (span, _) = parse_upload_text("0:05", 8).unwrap();
+        assert_eq!(span.unwrap().end_ms, 13_000, "limit comes from config");
+    }
+
+    #[test]
+    fn titles_that_start_with_a_number_are_not_times() {
+        for text in [
+            "300 spartans #epic",
+            "5 minutes of silence",
+            "99 luftballons",
+            "1917 #movie",
+            "12 angry men",
+            "3.5 stars",
+            "1,000 ways to die",
+            "2 fast 2 furious",
+            "5 - hello",
+            "5 to nowhere",
+            "007 theme",
+        ] {
+            let (span, rest) = upload(text);
+            assert_eq!(span, None, "{text}");
+            assert_eq!(rest, text.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+
+    #[test]
+    fn a_lone_number_is_a_start_time() {
+        // Documented trade-off: "1917" alone is 1917 seconds in, not a title.
+        assert_eq!(upload("1917").0, Some((1_917_000, 1_937_000)));
+    }
+
+    #[test]
+    fn no_times_means_the_whole_media() {
+        assert_eq!(upload(""), (None, "".into()));
+        assert_eq!(upload("   "), (None, "".into()));
+        assert_eq!(
+            upload("bruh moment #bruh"),
+            (None, "bruh moment #bruh".into())
+        );
+        assert_eq!(upload("#bruh"), (None, "#bruh".into()));
+        assert_eq!(
+            upload("bruh 0:05 0:12"),
+            (None, "bruh 0:05 0:12".into()),
+            "times only count at the start"
+        );
+        assert_eq!(upload("e:mc2"), (None, "e:mc2".into()));
+        assert_eq!(upload("a-b"), (None, "a-b".into()));
+        assert_eq!(
+            upload("2024-01-05 concert"),
+            (None, "2024-01-05 concert".into())
+        );
+        assert_eq!(upload("-5 degrees"), (None, "-5 degrees".into()));
+    }
+
+    #[test]
+    fn upload_text_extra_whitespace() {
+        assert_eq!(
+            upload("  0:05 \t 0:12 \n title   here "),
+            (Some((5_000, 12_000)), "title here".into())
+        );
+    }
+
+    #[test]
+    fn malformed_clock_times_are_errors_not_titles() {
+        for text in [
+            "1:5 title",
+            "1:75 title",
+            "1:2:3",
+            "0:05 1:5",
+            "1:5-1:9",
+            "5: title",
+        ] {
+            assert!(
+                matches!(parse_upload_text(text, MAX), Err(ClipError::BadTime(_))),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_span_rules_match_youtube() {
+        assert_eq!(
+            parse_upload_text("0:10 0:05", MAX),
+            Err(ClipError::EndNotAfterStart)
+        );
+        assert_eq!(
+            parse_upload_text("0:10 0:10", MAX),
+            Err(ClipError::EndNotAfterStart)
+        );
+        assert!(matches!(
+            parse_upload_text("0:10 1:10", MAX),
+            Err(ClipError::TooLong { max: 20, .. })
+        ));
+        assert!(
+            parse_upload_text("0:00 0:20.5", MAX).is_ok(),
+            "half a second of slack"
+        );
+        assert!(parse_upload_text("0:00 0:20.6", MAX).is_err());
+    }
+
+    #[test]
+    fn number_then_number_title_is_read_as_times() {
+        // Documented: after a start, a number is the end time.
+        assert!(matches!(
+            parse_upload_text("0:05 300 spartans", MAX),
+            Err(ClipError::TooLong { .. })
+        ));
+        assert_eq!(
+            upload("0:05 0:12 300 spartans"),
+            (Some((5_000, 12_000)), "300 spartans".into())
+        );
+    }
+
+    #[test]
+    fn upload_times_agree_with_youtube_times() {
+        for t in ["5", "0:05", "1:02", "1:00:05.5", "42.5"] {
+            let yt = ok(&format!("youtu.be/dQw4w9WgXcQ {t}")).clip;
+            let (span, _) = upload(t);
+            assert_eq!(span, Some((yt.start_ms, yt.end_ms)), "{t}");
+        }
     }
 }

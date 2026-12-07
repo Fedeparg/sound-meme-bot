@@ -6,9 +6,33 @@ A Telegram bot for sound memes, written in Rust for fun and learning.
 - **Use a sound:** in any chat, type `@yourbot bruh` and tap a result. It's sent as a voice message.
 - **One shared library.** Anyone can add sounds. You can rename or delete only your own (`/mine`, `/rename 12 new title #tags`, `/delete 12`). An optional admin can manage everything.
 
+- **Keep only part of a sound:** start the caption with times, or reply to a forwarded voice note with them (see below).
 - **Add a sound from YouTube:** send the link with a start time (see below).
 
 Coming next: duplicate detection by acoustic fingerprint.
+
+## Keep only part of an upload
+
+Voice notes, audio files and videos can be trimmed with the same times as YouTube (`83`, `1:23`, `1:02:03`, decimals): a start, an optional end, then the title and `#tags`.
+
+- **Caption:** `0:05 0:12 bruh moment #bruh` keeps 0:05 to 0:12. `0:05 bruh` keeps `MAX_CLIP_SECONDS` (20 s) from 0:05. No leading time means the whole file, as before.
+- **Forwards:** Telegram can't add a caption when you forward, so forward the voice note to the bot and **reply to it** with `0:05 0:12 bruh #bruh` (or just a title). The reply carries the audio, so the bot keeps no state. Replying to the bot's own "Saved as sound #N" message still renames.
+- **Too long?** A file over the limit with no times gets a hint to reply with the part you want. With times, only the kept part must fit the limit, so a 3-minute recording is fine if you keep 12 s of it.
+- **Past the end:** an end after the media is clamped; a start after it is an error.
+- **Duplicates:** a slice is saved as `<file_unique_id>-<start ms>-<end ms>`, so different slices of one voice note are different sounds and the same slice twice is a duplicate. Whole uploads keep the plain id.
+- **Cutting:** only the slice is stored. The cut is done on the output with stream copy (no re-encode, so Opus stays Opus; WAV and FLAC slices become FLAC) and lands within about 40 ms. Cutting before the input instead made Opus 0.3 s too long and an MP4 with video 4 s too long.
+
+**When do leading times count?** A title can start with a number, so the rule is:
+
+| Text | Meaning |
+|---|---|
+| `0:05 bruh`, `1:02:03 x`, `0:05-0:12 x` | times (a colon or a `a-b` range always counts) |
+| `5`, `12.5` (nothing else) | start time |
+| `5 12 bruh`, `5 0:12 x`, `5 - 12 x` | start and end |
+| `300 spartans #epic`, `5 minutes of silence`, `3.5 stars` | titles: a plain number followed by a word is not a time |
+| `1:5 title` | an error: a malformed colon time is never silently a title |
+
+Two traps: a lone number such as `1917` is a start time, and after a start the next number is read as the end (`0:05 300 spartans` is a 0:05 to 5:00 span, which is too long). Write `0:05 0:12 300 spartans`.
 
 ## Add a sound from YouTube
 
