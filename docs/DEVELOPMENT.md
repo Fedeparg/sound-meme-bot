@@ -10,6 +10,7 @@ see [USAGE.md](USAGE.md); for production see [DEPLOY.md](DEPLOY.md).
 - [Configuration](#configuration)
 - [YouTube and yt-dlp](#youtube-and-yt-dlp)
 - [Trimming internals](#trimming-internals)
+- [Similar sounds (acoustic fingerprints)](#similar-sounds-acoustic-fingerprints)
 - [Tests (and how Rust does them)](#tests-and-how-rust-does-them)
 
 ## How it works
@@ -18,6 +19,8 @@ see [USAGE.md](USAGE.md); for production see [DEPLOY.md](DEPLOY.md).
 you ──file──▶ handler ──spawn──▶ background job (max MAX_JOBS at once, rest queue)
                 │                  ⬇️ download from Telegram (or yt-dlp for YouTube)
                 │                  🎛️ ffprobe + keep original audio (copy, or FLAC for WAV)
+                │                  🔎 fingerprint it, compare with every saved sound
+                │                       similar? → show both, ask "Keep mine / Discard"
                 │                  🎛️ ffmpeg → OGG/Opus voice
                 │                  📤 send as voice → Telegram file_id
                 │                  💾 SQLite row + data/originals/<id>.mka
@@ -41,7 +44,8 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 - **Duplicates.** Telegram's `file_unique_id` identifies a file across
   uploads, so the same file is stored once. A save lock covers the duplicate
   check, the budget check and the insert, so two parallel jobs can't both save
-  the same sound or both squeeze under the budget.
+  the same sound or both squeeze under the budget. Different files that
+  *sound* the same are caught by [fingerprints](#similar-sounds-acoustic-fingerprints).
 - **Search.** Titles and tags are stored lowercased and without accents in a
   `search_text` column. A query matches when every word appears in it
   (`LIKE`, with `%` and `_` escaped), newest first, 50 per page.
@@ -88,6 +92,10 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 | `src/media.rs` | ffmpeg/ffprobe wrappers |
 | `src/youtube.rs` | YouTube message parsing + yt-dlp download |
 | `src/db.rs` + `migrations/` | SQLite (sqlx), search |
+| `src/fingerprint.rs` | Acoustic fingerprints: decode, spectrogram, peaks, landmarks, compare |
+| `src/similar.rs` + `migrations/0003_similar_audio.sql` | Fingerprint storage, the scan, sounds waiting for a decision, backfill |
+| `src/offer.rs` | The Telegram side: show similar sounds, Keep/Discard buttons, expiry, background tasks |
+| `src/fake_telegram.rs` | Test-only fake Telegram server (see [Tests](#tests-and-how-rust-does-them)) |
 | `src/text.rs` | Caption parsing, accent-insensitive search text |
 | `src/storage.rs` | Storage budget + NAS-bot warning |
 | `src/status.rs` | Live status messages |
@@ -209,6 +217,209 @@ download: `cargo test -- --ignored`.
   stream copy (no re-encode, so Opus stays Opus; WAV and FLAC slices become
   FLAC) and lands within about 40 ms. Cutting before the input instead made
   Opus 0.3 s too long and an MP4 with video 4 s too long.
+
+## Similar sounds (acoustic fingerprints)
+
+When a new sound is added (voice, upload or YouTube), the bot compares it with
+every saved sound. If one is very similar, it does not refuse the new one: it
+shows both and lets the owner of the new sound choose (see
+[USAGE.md](USAGE.md#when-a-sound-already-exists)). Everything below is why and
+how.
+
+### What the "embedding" is (it is not machine learning)
+
+The comparison needs a small number that stands for *what a clip sounds like*,
+so that two files of the same meme give almost the same number even though
+their bytes differ (MP3 vs Opus, louder, 0.4 s of silence in front). Comparing
+bytes or `file_unique_id`s cannot do that. People say "embedding" for any such
+signature; here it is an **acoustic fingerprint**: a hand-designed signature,
+no model, no training data, no GPU.
+
+| Option | How it works | For 1-5 s meme clips |
+|---|---|---|
+| **Chromaprint / AcoustID** (`fpcalc`) | Folds the spectrum into 12 pitch classes ("chroma") every 124 ms and compares the bit patterns | Built for songs, so it keys on melody and harmony, not on the timbre of a voice or an effect; AcoustID's own guidance is to fingerprint tens of seconds. It needs `fpcalc` (a C library) in the distroless image. Not measured here (not installed), judged a poor fit |
+| **Landmark hashes** (Shazam-style, **chosen**) | Keep only the loudest spectral peaks, hash pairs of peaks, compare the hashes that agree on one time offset | Designed to find short fragments inside noisy audio, so it also handles an excerpt of a longer clip. Pure Rust (about 460 lines plus its tests), no new dependency. Weak spot: sounds with almost no stable peaks (a bass boom, an explosion) |
+| **Learned embedding** (CLAP, VGGish...) | A neural network turns a clip into a vector of a few hundred numbers; compare by cosine similarity | Great at "sounds like a dog bark", which is not what we want: two different dog barks would be flagged. Needs a model file of tens to hundreds of MB and an inference runtime. Not measured here; expect far more CPU per clip than the 17 ms below |
+
+### How a fingerprint is computed (`src/fingerprint.rs`)
+
+1. ffmpeg decodes the stored original to mono 8 kHz samples (the same ffmpeg
+   as everywhere else; `-protocol_whitelist file`, a 60 s timeout, at most 120 s
+   of audio).
+2. A 64 ms Hann window slides along the audio in 16 ms steps; an FFT of each
+   window gives the loudness of 256 frequencies (0-4 kHz). The FFT is a 40-line
+   radix-2 implementation checked against the textbook formula in the tests.
+3. A point is a *peak* if it is the loudest within about ±125 Hz and ±100 ms
+   and within 50 dB of the clip's loudest point (so the volume does not
+   matter). At most 40 per second, strongest first.
+4. Each peak is paired with the next 6 peaks within 2 s. A pair becomes a
+   22-bit hash `(frequency 1, frequency 2, time gap)` stored with the time of
+   the first peak: a **landmark**. Landmarks are 64-bit integers
+   `hash << 32 | frame`, sorted. A typical 3 s clip has about 500.
+
+A time gap is stored in steps of 2 frames: cutting the clip somewhere else
+moves where the 16 ms frames fall, so a peak can land one frame earlier or
+later, and without the coarser step the hashes of a trimmed copy would not
+match.
+
+### The score and the threshold
+
+`compare(a, b)` merges the two sorted lists. Landmarks with the same hash are
+candidate matches, and each one votes for the time offset between the two
+clips (offset = frame in b - frame in a). For a copy of the same sound nearly
+all votes land on **one offset** (0, or 25 frames if one has 0.4 s of silence
+in front); for unrelated clips the few hash collisions land at random offsets.
+The score is the size of the biggest group of votes (±1 frame of slack):
+
+- `aligned`: how many landmarks line up;
+- `similarity = aligned / the smaller clip's landmark count` (0 to 1). Dividing
+  by the *smaller* one means an excerpt contained in a longer clip scores high.
+
+Two clips are "similar" when `aligned >= 8` **and** (`similarity >= 0.10`
+**or** `aligned >= 24`).
+
+The thresholds come from measurements, not guesses. A calibration corpus of 20
+clips (macOS `say` speech in several voices and languages, novelty voices, and
+synthetic tones and noise, 1-3 s each) was turned into 13 variants each (Opus
+24 kbps, MP3 64 kbps, AAC 48 kbps, 0.3 s cut off the front, 0.4 s of silence
+added, +6 dB, -6 dB, -20 dB, added noise, first 1 s, a 1 s excerpt from the
+middle, 5% faster, 10% slower). Every variant was scored against its own
+original, and every pair of different clips (37,240 pairs) against each other:
+
+| | Result |
+|---|---|
+| Unrelated pairs | 0 false positives; **at most 3 aligned landmarks** (the threshold is 8; 24 is "no chance") |
+| Variants of the same clip, 11 variants (all but speed) x 20 clips | 192 of 220 found (87%). Without the 5 clips that have under 40 landmarks (a sine boom, a noise explosion, a sweep, a 5-note trombone, a 0.5 s "bruh"): 160 of 165 (97%) |
+| Per variant | re-encodes (AAC, MP3, Opus) 17-19 of 20; gain changes 16-19; added noise 19; padding 19; a trimmed start 15; a 1 s excerpt 15-17 |
+| Sped up 5% / slowed 10% | 15 / 13 of 20: partly, but do not rely on it |
+
+The same-words-different-voice case (the same words read by two different voices)
+is correctly **not** flagged (`rick_daniel` vs `rick_fred`, `bruh_albert` vs
+`bruh_fred` in the corpus): it is a different recording.
+
+The rule `aligned >= 24` was added after the airhorn, a held chord, scored only
+7% in the share test: a held note repeats the same landmark every few frames,
+which inflates the clip's size without adding evidence.
+
+### Storing and matching (`src/similar.rs`)
+
+- **Table** `fingerprints(sound_id PRIMARY KEY REFERENCES sounds ON DELETE CASCADE,
+  version, landmarks BLOB)`: one blob of 8-byte landmarks per sound (about 2.2
+  KB on average). Deleting a sound deletes its fingerprint. `version` is
+  `fingerprint::VERSION`: bump it when any constant changes and the backfill
+  recomputes the old rows. An empty blob means "nothing to fingerprint" and is
+  never matched or retried.
+- **Matching is a brute-force scan**: every blob is read (batches of 1000 by
+  `sound_id`) and compared, on a blocking thread so the bot keeps answering
+  others. The sound row and its fingerprint are inserted in one transaction.
+- **Why no index?** Measured in the 512 MB / 2 CPU container, with a fake
+  library built from real fingerprints (see the table below), a scan of 10,000
+  sounds takes about 50 ms and about 11 MB. An inverted index (hash -> sounds)
+  answers in 0.1 ms but needs 0.75 s and 176 MB to build at 10,000 sounds and
+  has to be kept in step on every save and delete. A check happens once per new
+  sound, next to seconds of upload time, so 50 ms is not worth 15x the memory.
+  Time grows linearly with the library (about 5 µs per sound), so the scan
+  would take about half a second at 100,000 sounds (extrapolated, not
+  measured); that is where an in-memory cache (5.6 ms per 10,000 sounds,
+  measured) or an index would be worth adding.
+- **Race, accepted:** two near-identical sounds sent at the same moment both
+  pass the check (each runs before the other is saved). Both are saved; the
+  next one will be asked about. An admin dropping a whole folder of similar
+  files gets one question per file.
+
+### Waiting for the answer (`src/offer.rs`)
+
+A similar new sound is parked in `pending_sounds` (a row) and `data/pending/`
+(its audio), under its voice message with the two buttons. It lives in the
+database, not in memory, because every deploy restarts the bot.
+
+- The button data is `keep:<id>` / `drop:<id>`. A tap runs one
+  `DELETE ... WHERE id = ? AND added_by = ? RETURNING *`, so a double tap, Keep
+  racing Discard, a tap after expiry and a tap by someone else all end the same
+  way: nothing to claim, a polite "no longer open". Only the owner can answer,
+  once.
+- **Keep mine** goes through the normal `jobs::save`, so the exact-duplicate
+  check and the storage budget run again under the save lock.
+- Nothing here can replace or delete a saved sound. The only things an answer
+  can do are save or throw away the user's own new sound.
+- At most 5 open questions per user, expiry after 24 h (an hourly task edits
+  the message and deletes the audio), stray files in `pending/` with no row are
+  deleted after an hour of grace. Waiting audio counts against the storage
+  limit.
+- The exact-duplicate refusal (same Telegram `file_unique_id`, or same YouTube
+  video and times) is **kept as it was**. It costs nothing (no download, no
+  ffmpeg), and "keep mine" would be meaningless there: the file name on disk is
+  built from that id, so it cannot be stored twice. A re-encoded copy of the
+  same audio has a different id, so it goes through the fingerprint path and
+  the user gets the choice.
+- If a fingerprint cannot be computed, the sound is saved normally and the
+  backfill fills it in later: this check is a courtesy and never blocks adding.
+
+### Backfill
+
+At startup a background task fingerprints every sound that has none (or has an
+older `version`), oldest first, one at a time, each waiting for a job-queue
+slot like an upload. It never blocks the bot, never uses more than one job's
+worth of CPU, and uploads queued meanwhile go first. A sound whose original is
+missing gets an empty fingerprint (logged); one that fails to decode is logged
+and retried on the next start. The task logs progress every 100 sounds and a
+summary at the end (`RUST_LOG=info`).
+
+### Profiling the similarity check
+
+`examples/fingerprint_perf.rs` reuses the bot's own modules (like
+`examples/perf.rs`). `examples/fingerprint_perf.Dockerfile` builds it with the
+same ffmpeg and distroless base as the bot, so it can run under the compose
+limits:
+
+```bash
+docker build -f examples/fingerprint_perf.Dockerfile -t fingerprint-perf .
+run="docker run --rm --memory 512m --memory-swap 512m --cpus 2 -v $PWD/clips:/clips:ro -v fp-perf-data:/data fingerprint-perf"
+$run clip /clips/3s.mka 30                      # one clip: ffmpeg + fingerprint
+$run seed /data/lib.db 10000 /clips/lib         # a fake library of 10,000 sounds
+$run search /data/lib.db /clips/query.mka 20 scan   # the bot's own scan (also: db, mem, index)
+$run backfill /clips/lib 1000                   # fingerprint 1,000 stored sounds from disk
+docker volume rm fp-perf-data; docker image rm fingerprint-perf
+```
+
+`seed` builds the fake library from the real fingerprints of the clips in the
+folder, scrambled (a random mask on the low bits of each hash, a random time
+shift), so landmark counts and hash spread are realistic but nothing matches.
+`lab <dir>` is the calibration run described above (a directory of
+`<name>.wav` and `<name>__<variant>.<ext>` files).
+
+Measured on Docker Desktop (arm64, 10 cores, so one Mac core is faster than the
+NAS's CPU; compare the *ratios*, and expect several times more wall time on
+a slow CPU), `--memory 512m --memory-swap 512m --cpus 2`, release build. Speech clips; ffmpeg 8.0
+static (the bot's):
+
+| Clip | ffmpeg decode | fingerprint | CPU total (bot + ffmpeg) | landmarks |
+|---|---|---|---|---|
+| 1 s | 7.8 ms | 0.8 ms | 10.5 ms | 174 |
+| 3 s | 9.0 ms | 2.4 ms | 16.9 ms | 485 |
+| 5 s | 9.9 ms | 3.8 ms | 22.5 ms | 811 |
+| 10 s | 12.5 ms | 7.5 ms | 36.0 ms | 1,674 |
+| 20 s (the limit) | 18.0 ms | 15.2 ms | 65.7 ms | 3,752 |
+
+Peak memory for one clip: ffmpeg 37 MB (the same for every length), the bot's
+own share a few MB of buffers (a 20 s clip is 640 KB of samples and a few MB
+of spectrogram).
+
+| Saved sounds | Scan time (bot's code path, median) | CPU | Blobs | Inverted index: query / build / memory |
+|---|---|---|---|---|
+| 100 | 0.5 ms | 0.7 ms | 0.2 MB | 0.09 ms / 3 ms / 9 MB |
+| 1,000 | 4.7 ms | 6.8 ms | 2.1 MB | 0.09 ms / 56 ms / 48 MB |
+| 10,000 | 51.8 ms | 70 ms | 21 MB (DB 30 MB) | 0.10 ms / 750 ms / 176 MB |
+
+The scan's extra memory is one batch of 1000 blobs (about 2 MB), so the
+process stays near its idle size (11 MB at 10,000). Holding every fingerprint
+decoded in memory instead would make the scan 5.6 ms at 10,000 sounds for
+about 22 MB.
+
+Backfill (one sound at a time, `Semaphore(1)`): about **10 ms wall and 13 ms
+CPU per 1-3 s sound** (1,000 sounds in 9.8 s; 10,000 would take about
+100 s), **37 ms wall and 67 ms CPU per 20 s sound** (10,000 would take about
+6 minutes). It uses at most one CPU's worth.
 
 ## Tests (and how Rust does them)
 
