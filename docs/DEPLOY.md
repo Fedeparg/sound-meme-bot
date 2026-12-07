@@ -6,10 +6,11 @@ and tested** for that exact commit (it compiles nothing), and secrets live in a
 `production` **environment** that only `main` can use.
 
 ```
-PR ─▶ CI (GitHub's machines: fmt, clippy, tests, Docker build)
+PR ─▶ CI (GitHub's machines: fmt, clippy, tests ∥ Docker build, side by side)
         │ you merge
         ▼
 push to main ─▶ CI again ─▶ publishes ghcr.io/fedeparg/sound-meme-bot:<sha>
+        │                   (and :latest once the tests pass; docs-only merges skip all this)
         │ green?
         ▼
 deploy (NAS runner) ─▶ writes .env from the production environment
@@ -83,8 +84,11 @@ survives runner restarts and redeploys. Back up that folder with the rest of app
   After merging, open Actions → **deploy** → **Run workflow** (branch `main`, SHA
   empty). From then on every merge to `main` deploys by itself.
 - **Rollback:** Actions → deploy → Run workflow with an older commit's full SHA.
-  CI publishes an image for every commit on `main`, and the NAS also keeps the
-  previous one locally.
+  CI publishes an image for every commit on `main` that changes code, and the
+  NAS also keeps the previous one locally.
+- **Docs-only commits have no image** (CI skips them on `main`). If the newest
+  commit on `main` only changed docs, "SHA empty" fails to find its image: give
+  the full SHA of the latest green **CI** run on `main` instead.
 - **Logs:** `docker logs -f sound-meme-bot-sound-meme-bot-1` on the NAS.
 - **Image is private?** The workflow logs in to ghcr.io with its own short-lived
   token, so it works either way. To make the image public (the code is public anyway):

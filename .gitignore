@@ -8,3 +8,6 @@
 *.db
 *.db-shm
 *.db-wal
+
+# Worktrees made by Claude Code (Settings → Worktree location)
+.claude/worktrees/

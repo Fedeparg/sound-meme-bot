@@ -117,8 +117,10 @@ docker compose up -d --build
 
 `compose.yaml` limits the container to 2 CPUs and 512 MB of RAM (no swap), runs it as
 `99:100` (Unraid's `nobody:users`), and stores everything in `./data`. CI
-publishes `ghcr.io/fedeparg/sound-meme-bot:<sha>` (and `:latest`) for every
-commit on `main`, and the NAS deploys it automatically ([DEPLOY.md](DEPLOY.md)).
+publishes `ghcr.io/fedeparg/sound-meme-bot:<sha>` for every commit on `main`
+(and moves `:latest` to it once the tests pass too), and the NAS deploys it
+automatically ([DEPLOY.md](DEPLOY.md)). Merges that only change docs (`*.md`,
+`docs/`, `assets/`) skip CI on `main`: there is nothing new to build or deploy.
 
 **What's in the image.** It's a multi-stage build. Dependencies are compiled in
 their own cached layer. ffmpeg comes as prebuilt static binaries (not
