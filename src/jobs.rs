@@ -43,7 +43,7 @@ impl std::fmt::Display for UserError {
 }
 impl std::error::Error for UserError {}
 
-fn user_err(msg: impl Into<String>) -> anyhow::Error {
+pub(crate) fn user_err(msg: impl Into<String>) -> anyhow::Error {
     UserError(msg.into()).into()
 }
 

@@ -7,6 +7,7 @@ mod media;
 mod status;
 mod storage;
 mod text;
+mod youtube;
 
 use std::{sync::Arc, time::Duration};
 

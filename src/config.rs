@@ -24,6 +24,8 @@ pub struct Config {
     pub max_clip_seconds: u32,
     /// How many downloads/conversions run at once; the rest wait in a queue.
     pub max_jobs: usize,
+    /// The `yt-dlp` program used for YouTube imports (`YTDLP_PATH`, default: found on PATH).
+    pub ytdlp_path: PathBuf,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +83,9 @@ impl Config {
             admin_id,
             max_clip_seconds: parse_or(&get, "MAX_CLIP_SECONDS", 20)?,
             max_jobs: parse_or(&get, "MAX_JOBS", 2)?.max(1),
+            ytdlp_path: non_empty(&get, "YTDLP_PATH")
+                .unwrap_or_else(|| "yt-dlp".into())
+                .into(),
         })
     }
 
@@ -143,6 +148,7 @@ mod tests {
             admin_id: admin.map(UserId),
             max_clip_seconds: 120,
             max_jobs: 2,
+            ytdlp_path: "yt-dlp".into(),
         }
     }
 
@@ -215,6 +221,7 @@ mod tests {
         assert_eq!(c.admin_id, None);
         assert_eq!(c.max_clip_seconds, 20);
         assert_eq!(c.max_jobs, 2);
+        assert_eq!(c.ytdlp_path, PathBuf::from("yt-dlp"));
     }
 
     #[test]
@@ -226,6 +233,7 @@ mod tests {
             ("ADMIN_ID", " \t"),
             ("MAX_CLIP_SECONDS", ""),
             ("MAX_JOBS", "\n"),
+            ("YTDLP_PATH", " "),
             ("NOTIFY_BOT_TOKEN", ""),
             ("NOTIFY_CHAT_ID", ""),
         ])
@@ -236,6 +244,7 @@ mod tests {
         assert_eq!(c.admin_id, None);
         assert_eq!(c.max_clip_seconds, 20);
         assert_eq!(c.max_jobs, 2);
+        assert_eq!(c.ytdlp_path, PathBuf::from("yt-dlp"));
         assert!(c.notify.is_none());
     }
 
@@ -248,6 +257,7 @@ mod tests {
             ("ADMIN_ID", "99"),
             ("MAX_CLIP_SECONDS", "30"),
             ("MAX_JOBS", "6"),
+            ("YTDLP_PATH", "/opt/bin/yt-dlp"),
             ("NOTIFY_BOT_TOKEN", "123:abc"),
             ("NOTIFY_CHAT_ID", "555"),
         ])
@@ -258,6 +268,7 @@ mod tests {
         assert_eq!(c.admin_id, Some(UserId(99)));
         assert_eq!(c.max_clip_seconds, 30);
         assert_eq!(c.max_jobs, 6);
+        assert_eq!(c.ytdlp_path, PathBuf::from("/opt/bin/yt-dlp"));
         let n = c.notify.unwrap();
         assert_eq!(n.bot_token, "123:abc");
         assert_eq!(n.chat_id, ChatId(555));
