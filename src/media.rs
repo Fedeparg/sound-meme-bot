@@ -70,6 +70,14 @@ fn parse_probe(out: &str) -> Result<Probe> {
     })
 }
 
+/// Is a clip longer than the limit? Telegram rounds durations to whole seconds
+/// and ffprobe doesn't, so allow half a second of slack: a 20.3 s clip that
+/// Telegram calls "20 s" must not pass one check and fail the other.
+pub fn too_long(duration_secs: f64, max_secs: u32) -> bool {
+    // NaN compares false with everything, so treat it as too long explicitly.
+    duration_secs.is_nan() || duration_secs > max_secs as f64 + 0.5
+}
+
 /// Is this codec uncompressed (so worth turning into FLAC)?
 pub fn is_uncompressed(codec: &str) -> bool {
     codec.starts_with("pcm_")
@@ -131,6 +139,21 @@ mod tests {
     use std::path::PathBuf;
 
     // ---- parse_probe / is_uncompressed (pure) ----
+
+    #[test]
+    fn clip_length_limit_has_half_a_second_of_slack() {
+        assert!(!too_long(20.0, 20));
+        assert!(
+            !too_long(20.5, 20),
+            "Telegram would call this 20 s or 21 s; accept"
+        );
+        assert!(too_long(20.51, 20));
+        assert!(too_long(21.0, 20));
+        assert!(!too_long(0.0, 20));
+        assert!(too_long(1.0, 0), "a limit of 0 rejects real clips");
+        assert!(too_long(f64::NAN, 20), "unknown length is never accepted");
+        assert!(too_long(f64::INFINITY, 20));
+    }
 
     #[test]
     fn parses_probe_output() {

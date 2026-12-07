@@ -270,7 +270,10 @@ pub fn precheck(media: &Media, max_clip_seconds: u32) -> Result<(), String> {
             "That file is over 20 MB, which is more than Telegram lets bots download.".into(),
         );
     }
-    if let Some(d) = media.duration.filter(|&d| d > max_clip_seconds) {
+    if let Some(d) = media
+        .duration
+        .filter(|&d| crate::media::too_long(d as f64, max_clip_seconds))
+    {
         return Err(format!(
             "That's {d} s long; the limit is {max_clip_seconds} s. Trim it and send it again."
         ));

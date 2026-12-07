@@ -20,7 +20,7 @@ pub struct Config {
     pub notify: Option<Notify>,
     /// Optional admin who can rename/delete any sound.
     pub admin_id: Option<UserId>,
-    /// Longest clip we accept, in seconds.
+    /// Longest clip we accept, in seconds (default 20: plenty for a meme, keeps storage small).
     pub max_clip_seconds: u32,
     /// How many downloads/conversions run at once; the rest wait in a queue.
     pub max_jobs: usize,
@@ -79,7 +79,7 @@ impl Config {
             storage_warn_bytes: mb_to_bytes("STORAGE_WARN_MB", warn_mb)?,
             notify,
             admin_id,
-            max_clip_seconds: parse_or(&get, "MAX_CLIP_SECONDS", 120)?,
+            max_clip_seconds: parse_or(&get, "MAX_CLIP_SECONDS", 20)?,
             max_jobs: parse_or(&get, "MAX_JOBS", 2)?.max(1),
         })
     }
@@ -213,7 +213,7 @@ mod tests {
         assert_eq!(c.storage_warn_bytes, 800 * MB);
         assert!(c.notify.is_none());
         assert_eq!(c.admin_id, None);
-        assert_eq!(c.max_clip_seconds, 120);
+        assert_eq!(c.max_clip_seconds, 20);
         assert_eq!(c.max_jobs, 2);
     }
 
@@ -234,7 +234,7 @@ mod tests {
         assert_eq!(c.storage_warn_bytes, 800 * MB);
         assert_eq!(c.data_dir, PathBuf::from("./data"));
         assert_eq!(c.admin_id, None);
-        assert_eq!(c.max_clip_seconds, 120);
+        assert_eq!(c.max_clip_seconds, 20);
         assert_eq!(c.max_jobs, 2);
         assert!(c.notify.is_none());
     }

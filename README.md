@@ -78,7 +78,7 @@ Only where the bot runs. It's never in git, the Docker image (which is public) o
 | `STORAGE_WARN_MB` | `800` | Notify once when crossed |
 | `NOTIFY_BOT_TOKEN`, `NOTIFY_CHAT_ID` | unset | Bot + chat used for the warning |
 | `ADMIN_ID` | unset | Telegram user ID that can rename/delete anything |
-| `MAX_CLIP_SECONDS` | `120` | Longest clip accepted |
+| `MAX_CLIP_SECONDS` | `20` | Longest clip accepted (uploads and, later, YouTube) |
 | `MAX_JOBS` | `2` | Parallel downloads/conversions; the rest queue |
 | `RUST_LOG` | `info` | Log level |
 

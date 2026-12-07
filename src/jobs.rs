@@ -191,7 +191,7 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
         log::info!("probe failed: {e:#}");
         user_err("I couldn't find any audio in that file.")
     })?;
-    if probe.duration_secs > cfg.max_clip_seconds as f64 {
+    if media::too_long(probe.duration_secs, cfg.max_clip_seconds) {
         return Err(user_err(format!(
             "That's {:.0} s long; the limit is {} s. Trim it and send it again.",
             probe.duration_secs, cfg.max_clip_seconds
