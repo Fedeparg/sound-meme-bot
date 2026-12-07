@@ -190,18 +190,32 @@ pub struct Peak {
     pub mag: f32,
 }
 
-/// Sliding-window maximum, written the simple way: for each position, the max
-/// of `radius` values either side. Cost `O(len × radius)`, fine for radius ≤ 8.
+/// `dst[i] = max(dst[i], src[i])` for every `i`: the one loop every max filter
+/// below is built from. Plain slices of equal length, no branches that depend
+/// on neighbours, so the compiler turns it into SIMD `max` instructions.
+fn max_into(dst: &mut [f32], src: &[f32]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        // A select, not a conditional store, so the loop vectorizes.
+        *d = if s > *d { s } else { *d };
+    }
+}
+
+/// Sliding-window maximum: `dst[i]` is the maximum of `src` within `radius`
+/// of `i`. Instead of scanning a window per position it takes the maximum of
+/// the whole row against the row shifted by 1, 2, ... `radius` places each
+/// way; each pass is a straight loop over contiguous floats (SIMD-friendly).
 fn max_filter(src: &[f32], dst: &mut [f32], radius: usize) {
-    for (i, out) in dst.iter_mut().enumerate().take(src.len()) {
-        let lo = i.saturating_sub(radius);
-        let hi = (i + radius + 1).min(src.len());
-        *out = src[lo..hi].iter().copied().fold(f32::MIN, f32::max);
+    let len = src.len().min(dst.len());
+    dst[..len].copy_from_slice(&src[..len]);
+    for k in 1..=radius.min(len.saturating_sub(1)) {
+        max_into(&mut dst[..len - k], &src[k..len]);
+        max_into(&mut dst[k..len], &src[..len - k]);
     }
 }
 
 /// For every cell, the maximum of its neighbourhood (`PEAK_FREQ_RADIUS` bins,
-/// `PEAK_TIME_RADIUS` frames). Separable: first along frequency, then time.
+/// `PEAK_TIME_RADIUS` frames). Separable: first along frequency (within each
+/// frame), then along time (frame against frame, bin by bin).
 pub fn dilate(spec: &[f32], frames: usize) -> Vec<f32> {
     let mut along_freq = vec![0.0f32; spec.len()];
     for f in 0..frames {
@@ -212,14 +226,15 @@ pub fn dilate(spec: &[f32], frames: usize) -> Vec<f32> {
         );
     }
     let mut dilated = vec![0.0f32; spec.len()];
-    let (mut col, mut col_max) = (vec![0.0f32; frames], vec![0.0f32; frames]);
-    for b in 0..BINS {
-        for f in 0..frames {
-            col[f] = along_freq[f * BINS + b];
-        }
-        max_filter(&col, &mut col_max, PEAK_TIME_RADIUS);
-        for f in 0..frames {
-            dilated[f * BINS + b] = col_max[f];
+    for f in 0..frames {
+        let out = &mut dilated[f * BINS..(f + 1) * BINS];
+        out.copy_from_slice(&along_freq[f * BINS..(f + 1) * BINS]);
+        let (lo, hi) = (
+            f.saturating_sub(PEAK_TIME_RADIUS),
+            (f + PEAK_TIME_RADIUS + 1).min(frames),
+        );
+        for g in (lo..hi).filter(|&g| g != f) {
+            max_into(out, &along_freq[g * BINS..(g + 1) * BINS]);
         }
     }
     dilated
@@ -659,6 +674,67 @@ mod tests {
                 .filter(|p| p.frame as usize / FRAMES_PER_SECOND == second)
                 .count();
             assert!(n <= PEAKS_PER_SECOND, "second {second}: {n}");
+        }
+    }
+
+    /// The first, plain version of the neighbourhood maximum: for each cell,
+    /// look at every cell in the window. Slow, obviously right.
+    fn dilate_reference(spec: &[f32], frames: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; spec.len()];
+        for f in 0..frames {
+            for b in 0..BINS {
+                let mut m = f32::MIN;
+                for g in f.saturating_sub(PEAK_TIME_RADIUS)..(f + PEAK_TIME_RADIUS + 1).min(frames)
+                {
+                    for c in
+                        b.saturating_sub(PEAK_FREQ_RADIUS)..(b + PEAK_FREQ_RADIUS + 1).min(BINS)
+                    {
+                        m = m.max(spec[g * BINS + c]);
+                    }
+                }
+                out[f * BINS + b] = m;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn dilate_matches_the_plain_version_exactly() {
+        // 0 and 1 frame, fewer than the radius, exactly the window, and longer.
+        for frames in [0usize, 1, 2, 6, 7, 13, 14, 40] {
+            let mut x = 0x2545F4914F6CDD1Du64;
+            let spec: Vec<f32> = (0..frames * BINS)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 40) as f32 / 1000.0
+                })
+                .collect();
+            assert_eq!(
+                dilate(&spec, frames),
+                dilate_reference(&spec, frames),
+                "{frames} frames"
+            );
+        }
+    }
+
+    #[test]
+    fn dilate_of_a_single_spike_fills_exactly_its_window() {
+        let frames = 30;
+        let mut spec = vec![0.0f32; frames * BINS];
+        spec[15 * BINS + 100] = 1.0;
+        let out = dilate(&spec, frames);
+        for f in 0..frames {
+            for b in 0..BINS {
+                let inside =
+                    f.abs_diff(15) <= PEAK_TIME_RADIUS && b.abs_diff(100) <= PEAK_FREQ_RADIUS;
+                assert_eq!(
+                    out[f * BINS + b],
+                    if inside { 1.0 } else { 0.0 },
+                    "({f},{b})"
+                );
+            }
         }
     }
 
