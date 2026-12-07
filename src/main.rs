@@ -7,6 +7,7 @@ mod media;
 mod status;
 mod storage;
 mod text;
+mod usage;
 mod youtube;
 
 use std::{sync::Arc, time::Duration};
@@ -78,6 +79,9 @@ async fn main() -> anyhow::Result<()> {
     // Routing: inline queries anywhere; messages only in private chats with the bot.
     let handler = dptree::entry()
         .branch(Update::filter_inline_query().endpoint(bot::on_inline))
+        // Which result someone picked. Telegram only sends these with
+        // BotFather's /setinlinefeedback turned on (see docs/botfather.md).
+        .branch(Update::filter_chosen_inline_result().endpoint(bot::on_chosen))
         .branch(
             Update::filter_message()
                 .filter(|m: Message| m.chat.is_private())
