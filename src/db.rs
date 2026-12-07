@@ -126,6 +126,15 @@ pub async fn search(pool: &SqlitePool, query: &str, limit: i64, offset: i64) -> 
     Ok(q.bind(limit).bind(offset).fetch_all(pool).await?)
 }
 
+/// A user's own sounds, newest first (for /mine).
+pub async fn list_by_user(pool: &SqlitePool, user: i64, limit: i64) -> Result<Vec<Sound>> {
+    Ok(sqlx::query_as("SELECT * FROM sounds WHERE added_by = ? ORDER BY id DESC LIMIT ?")
+        .bind(user)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?)
+}
+
 pub async fn rename(pool: &SqlitePool, id: i64, labels: &Labels) -> Result<bool> {
     let done = sqlx::query("UPDATE sounds SET title = ?, tags = ?, search_text = ? WHERE id = ?")
         .bind(&labels.title)
@@ -230,6 +239,18 @@ mod tests {
         insert(&pool, &sample("plain", "u2")).await.unwrap();
         assert_eq!(search(&pool, "%", 50, 0).await.unwrap().len(), 1);
         assert_eq!(search(&pool, "_", 50, 0).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn lists_only_own_sounds() {
+        let pool = connect_memory().await.unwrap();
+        insert(&pool, &sample("mine", "u1")).await.unwrap();
+        let mut other = sample("theirs", "u2");
+        other.added_by = 99;
+        insert(&pool, &other).await.unwrap();
+        let mine = list_by_user(&pool, 42, 50).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].title, "mine");
     }
 
     #[tokio::test]

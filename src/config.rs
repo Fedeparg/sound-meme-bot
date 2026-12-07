@@ -22,6 +22,8 @@ pub struct Config {
     pub admin_id: Option<UserId>,
     /// Longest clip we accept, in seconds.
     pub max_clip_seconds: u32,
+    /// How many downloads/conversions run at once; the rest wait in a queue.
+    pub max_jobs: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +59,7 @@ impl Config {
             notify,
             admin_id,
             max_clip_seconds: parse_or("MAX_CLIP_SECONDS", 120)?,
+            max_jobs: parse_or("MAX_JOBS", 2)?.max(1),
         })
     }
 
@@ -66,6 +69,17 @@ impl Config {
 
     pub fn database_path(&self) -> PathBuf {
         self.data_dir.join("sounds.db")
+    }
+
+    /// Scratch space for jobs. Inside DATA_DIR so moving a finished file into
+    /// `originals/` is a cheap rename on the same disk (same Docker volume).
+    pub fn work_dir(&self) -> PathBuf {
+        self.data_dir.join("tmp")
+    }
+
+    /// May `user` rename/delete a sound added by `added_by`? Owner or admin only.
+    pub fn can_manage(&self, added_by: i64, user: UserId) -> bool {
+        added_by as u64 == user.0 || self.admin_id == Some(user)
     }
 }
 
@@ -83,5 +97,30 @@ where
     match non_empty(key) {
         Some(v) => v.trim().parse().with_context(|| format!("{key} is not valid: {v:?}")),
         None => Ok(default),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(admin: Option<u64>) -> Config {
+        Config {
+            data_dir: "./data".into(),
+            storage_limit_bytes: 0,
+            storage_warn_bytes: 0,
+            notify: None,
+            admin_id: admin.map(UserId),
+            max_clip_seconds: 120,
+            max_jobs: 2,
+        }
+    }
+
+    #[test]
+    fn only_owner_or_admin_can_manage() {
+        assert!(cfg(None).can_manage(7, UserId(7)), "owner");
+        assert!(!cfg(None).can_manage(7, UserId(8)), "someone else");
+        assert!(cfg(Some(1)).can_manage(7, UserId(1)), "admin");
+        assert!(!cfg(Some(1)).can_manage(7, UserId(8)));
     }
 }
