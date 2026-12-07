@@ -7,6 +7,7 @@ mod media;
 mod status;
 mod storage;
 mod text;
+mod usage;
 mod youtube;
 
 use std::{sync::Arc, time::Duration};
@@ -33,6 +34,8 @@ pub struct AppState {
     pub activity: ChatActivity,
     /// Serializes "check budget + store file + insert row".
     pub save_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The popular sounds, recomputed hourly in the background.
+    pub popular: usage::Popular,
 }
 
 #[tokio::main]
@@ -62,6 +65,7 @@ async fn main() -> anyhow::Result<()> {
         cfg: Arc::new(cfg),
         activity: ChatActivity::default(),
         save_lock: Arc::default(),
+        popular: usage::Popular::default(),
     };
 
     // teloxide's default client gives every request 17 s in total, including
@@ -73,11 +77,15 @@ async fn main() -> anyhow::Result<()> {
     let bot: TgBot =
         Bot::with_client(token, client).throttle(teloxide::adaptors::throttle::Limits::default());
     bot.set_my_commands(Command::bot_commands()).await?;
+    usage::spawn_hourly_jobs(state.pool.clone(), state.popular.clone());
     log::info!("Starting @{}", bot.get_me().await?.username());
 
     // Routing: inline queries anywhere; messages only in private chats with the bot.
     let handler = dptree::entry()
         .branch(Update::filter_inline_query().endpoint(bot::on_inline))
+        // Which result someone picked. Telegram only sends these with
+        // BotFather's /setinlinefeedback turned on (see docs/botfather.md).
+        .branch(Update::filter_chosen_inline_result().endpoint(bot::on_chosen))
         .branch(
             Update::filter_message()
                 .filter(|m: Message| m.chat.is_private())

@@ -7,7 +7,9 @@
 
 use teloxide::{
     prelude::*,
-    types::{FileId, InlineQueryResult, InlineQueryResultCachedVoice, InputFile, Me},
+    types::{
+        ChosenInlineResult, FileId, InlineQueryResult, InlineQueryResultCachedVoice, InputFile, Me,
+    },
 };
 
 use crate::{
@@ -18,6 +20,7 @@ use crate::{
     status::reply_params,
     storage,
     text::{self, parse_labels},
+    usage::{self, Event, Kind},
     youtube::{self, ClipError, Span},
 };
 
@@ -94,6 +97,11 @@ pub async fn on_command(
                 storage::mb(state.cfg.storage_limit_bytes)
             )
         }
+        Command::Stats if state.cfg.admin_id == Some(user) => {
+            let stats = usage::stats(&state.pool, usage::now()).await?;
+            usage::format_stats(&stats, state.cfg.storage_limit_bytes)
+        }
+        Command::Stats => "Only the bot's admin can see usage numbers.".to_string(),
     };
     bot.send_message(msg.chat.id, reply)
         .reply_parameters(reply_params(msg.id))
@@ -199,6 +207,8 @@ pub async fn on_message(bot: TgBot, msg: Message, me: Me, state: AppState) -> Ha
 async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
     // Exact duplicate (same Telegram file, or same video and times).
     if let Some(existing) = db::find_by_unique_id(&state.pool, &job.source_unique_id).await? {
+        let refused = Event::new(Kind::Refused, job.user.0 as i64).sound(existing.id);
+        usage::record(&state.pool, refused.detail("duplicate"), usage::now()).await;
         bot.send_voice(job.chat, InputFile::file_id(FileId(existing.voice_file_id)))
             .caption(format!(
                 "This one is already saved as sound #{}: {}",
@@ -210,6 +220,8 @@ async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
     }
     let limit = jobs::job_limit(&state.cfg, job.user);
     let Some(slot) = state.queue.try_reserve(job.user, limit) else {
+        let refused = Event::new(Kind::Refused, job.user.0 as i64).detail("limit");
+        usage::record(&state.pool, refused, usage::now()).await;
         bot.send_message(
             job.chat,
             format!("⏳ You already have {limit} files processing. Send this one again when they're done."),
@@ -224,8 +236,23 @@ async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
 
 pub async fn on_inline(bot: TgBot, q: InlineQuery, state: AppState) -> HandlerResult {
     let offset = parse_offset(&q.offset);
-    let sounds = db::search(&state.pool, &q.query, INLINE_PAGE, offset).await?;
-    let next = next_offset(offset, sounds.len(), INLINE_PAGE);
+    // Nothing typed yet: one short list of your recent sounds, then the
+    // popular ones (no further pages). It differs per person, so Telegram
+    // must not cache it for everyone.
+    let personal = q.query.trim().is_empty();
+    let (sounds, next) = if personal {
+        let first_page = offset == 0;
+        let sounds = if first_page {
+            usage::suggestions(&state.pool, &state.popular, q.from.id.0 as i64).await?
+        } else {
+            vec![]
+        };
+        (sounds, String::new())
+    } else {
+        let sounds = db::search(&state.pool, &q.query, INLINE_PAGE, offset).await?;
+        let next = next_offset(offset, sounds.len(), INLINE_PAGE);
+        (sounds, next)
+    };
     let results = sounds.into_iter().map(|s| {
         InlineQueryResult::CachedVoice(InlineQueryResultCachedVoice::new(
             s.id.to_string(),
@@ -236,8 +263,20 @@ pub async fn on_inline(bot: TgBot, q: InlineQuery, state: AppState) -> HandlerRe
     bot.answer_inline_query(q.id, results)
         // Short cache so newly added sounds show up within seconds.
         .cache_time(5)
+        .is_personal(personal)
         .next_offset(next)
         .await?;
+    Ok(())
+}
+
+/// Someone sent one of our sounds from inline mode: remember it for their
+/// "recent" list, the popularity ranking and /stats.
+pub async fn on_chosen(r: ChosenInlineResult, state: AppState) -> HandlerResult {
+    // Result ids are sound ids (see on_inline); anything else isn't ours.
+    if let Ok(id) = r.result_id.parse::<i64>() {
+        let sent = Event::new(Kind::Sent, r.from.id.0 as i64).sound(id);
+        usage::record(&state.pool, sent, usage::now()).await;
+    }
     Ok(())
 }
 

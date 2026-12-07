@@ -57,6 +57,7 @@ mine - List the sounds you added
 rename - Rename a sound: /rename <id> <title #tags>
 delete - Delete one of your sounds: /delete <id>
 storage - How full the sound closet is
+stats - Usage numbers (admin only)
 ```
 
 ## 5. `/setinline`
@@ -69,7 +70,11 @@ search sounds…
 
 ## 6. `/setinlinefeedback`
 
-Not needed. It only reports which inline result a user picked, and the bot doesn't use that. Leave it at the default (disabled).
+**Turn it on, at 100%.** It tells the bot which sound someone picked in inline
+mode. That powers "your recent sounds first, then the popular ones" when you
+type `@BruhBoxBot` with nothing after it, and the counts in `/stats`. With it
+off, the bot still works, but those lists fall back to newest first and
+`/stats` shows no sends.
 
 ## 7. `/setuserpic`
 

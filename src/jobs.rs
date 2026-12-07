@@ -30,6 +30,7 @@ use crate::{
     status::{Status, reply_params},
     storage,
     text::{self, Labels},
+    usage::{self, Event, Kind},
     youtube::{self, Span},
 };
 
@@ -149,6 +150,22 @@ pub enum Source {
     YouTube(youtube::Clip),
 }
 
+impl Source {
+    /// Short name for usage stats.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Source::Telegram {
+                is_voice: true,
+                span: None,
+                ..
+            } => "voice",
+            Source::Telegram { span: Some(_), .. } => "trimmed upload",
+            Source::Telegram { .. } => "upload",
+            Source::YouTube(_) => "youtube",
+        }
+    }
+}
+
 /// What the user sent us, already validated by the handler.
 pub struct Job {
     pub chat: ChatId,
@@ -182,20 +199,34 @@ pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
             Err(e) => return log::error!("could not post status: {e}"),
         };
 
-        if let Err(e) = run(&bot, &state, &job, &mut status).await {
-            let text = match e.downcast_ref::<UserError>() {
-                Some(user_error) => format!("❌ {user_error}"),
-                None => {
-                    log::error!("job for chat {chat} failed: {e:#}");
-                    "❌ Something went wrong processing that file. Try again later.".to_string()
-                }
-            };
-            status.set(&text).await;
+        let started = std::time::Instant::now();
+        let user = job.user.0 as i64;
+        match run(&bot, &state, &job, &mut status).await {
+            Ok(id) => {
+                let ms = started.elapsed().as_millis() as i64;
+                let added = Event::new(Kind::Added, user).sound(id).ms(ms);
+                let added = added.detail(job.source.kind());
+                usage::record(&state.pool, added, usage::now()).await;
+            }
+            Err(e) => {
+                let (text, reason) = match e.downcast_ref::<UserError>() {
+                    Some(user_error) => (format!("❌ {user_error}"), user_error.0.clone()),
+                    None => {
+                        log::error!("job for chat {chat} failed: {e:#}");
+                        let text = "❌ Something went wrong processing that file. Try again later.";
+                        (text.to_string(), "internal error".to_string())
+                    }
+                };
+                let failed = Event::new(Kind::Failed, user).detail(&reason);
+                usage::record(&state.pool, failed, usage::now()).await;
+                status.set(&text).await;
+            }
         }
     });
 }
 
-async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> Result<()> {
+/// Process one job; returns the new sound's id.
+async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> Result<i64> {
     let cfg = &state.cfg;
 
     // 1. Wait for a free slot. `waiting` is only for the status message.
@@ -337,7 +368,7 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
         );
         storage::notify_owner(cfg, &text).await;
     }
-    Ok(())
+    Ok(id)
 }
 
 /// Returns the new sound id and the storage used before it was added.
@@ -485,6 +516,23 @@ pub fn default_labels(fallback: Option<&str>, source_title: Option<&str>) -> Lab
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_kinds_name_each_way_of_adding() {
+        let tg = |is_voice, span| Source::Telegram {
+            file_id: FileId("f".into()),
+            is_voice,
+            span,
+        };
+        let span = Some(Span {
+            start_ms: 0,
+            end_ms: 1000,
+        });
+        assert_eq!(tg(true, None).kind(), "voice");
+        assert_eq!(tg(false, None).kind(), "upload");
+        assert_eq!(tg(true, span).kind(), "trimmed upload");
+        assert_eq!(tg(false, span).kind(), "trimmed upload");
+    }
 
     fn labels(title: &str, tags: &[&str]) -> Labels {
         Labels {
