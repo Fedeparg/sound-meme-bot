@@ -1,0 +1,166 @@
+# Continuous deployment to the NAS through a self-hosted runner.
+#
+# Runs when the `CI` workflow FINISHES GREEN on a push to `main` (i.e. after a PR
+# you merged), never on PRs. It does not build anything: it pulls the image CI
+# already built and tested for that exact commit (ghcr.io/…:<sha>) and restarts
+# the bot with it.
+#
+# ⚠️ The repository is public. On `pull_request`, GitHub runs the workflow files
+# FROM THE PR, so a stranger's PR could add a job with
+# `runs-on: [self-hosted, sound-meme-bot]` and run code on the NAS (the runner
+# has the Docker socket = root). What prevents that is the repo setting
+# "Require approval for all outside collaborators" (see docs/DEPLOY.md): never
+# click "Approve and run" on a PR you haven't read, workflows included.
+#
+# Guards that make the gate impossible to skip:
+#   1. The job's `if`: CI succeeded, on a `push` (not a PR), in THIS repository
+#      (not a fork), on `main`. `head_branch` alone isn't enough: a fork's
+#      branch can also be called `main`.
+#   2. It deploys the CI run's `head_sha`, not the branch tip, so exactly what
+#      was tested goes out even if more commits landed meanwhile.
+#   3. Secrets live in the `production` environment, which only `main` may use.
+#
+# `workflow_run` only fires from the copy of this file on `main`, so the first
+# deploy after merging this file is easiest done by hand: Actions → deploy →
+# Run workflow. The same button rolls back: give it an older commit SHA.
+
+name: deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full commit SHA to deploy (empty = latest main). Its image must exist on ghcr.io.
+        required: false
+        default: ''
+
+concurrency:
+  # One deployment at a time, and never cancel one halfway.
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: read # pull the image from ghcr.io even if the package is private
+
+jobs:
+  deploy:
+    if: >-
+      github.repository == 'Fedeparg/sound-meme-bot' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main'))
+    # Both labels: only the sound-meme-bot runner, never another self-hosted one.
+    runs-on: [self-hosted, sound-meme-bot]
+    environment: production
+    timeout-minutes: 15
+    env:
+      SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || inputs.sha || github.sha }}
+      DATA_PATH: ${{ vars.DATA_PATH || '/mnt/user/appdata/sound-meme-bot/data' }}
+      COMPOSE: docker compose --env-file .env.compose
+    steps:
+      # `inputs.sha` is typed by a person: only accept a full hex SHA before it
+      # goes anywhere near a command or an image name.
+      - name: Validate the commit SHA
+        run: |
+          if ! printf '%s' "$SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::Not a full commit SHA: $SHA"
+            exit 1
+          fi
+          echo "IMAGE=ghcr.io/fedeparg/sound-meme-bot:$SHA" >> "$GITHUB_ENV"
+
+      # Only compose.yaml is needed: no source code is built or run here.
+      - name: Checkout compose.yaml at that commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+          sparse-checkout: compose.yaml
+          sparse-checkout-cone-mode: false
+
+      - name: Write the bot's .env (ephemeral)
+        env:
+          TELOXIDE_TOKEN: ${{ secrets.TELOXIDE_TOKEN }}
+          NOTIFY_BOT_TOKEN: ${{ secrets.NOTIFY_BOT_TOKEN }}
+          NOTIFY_CHAT_ID: ${{ vars.NOTIFY_CHAT_ID }}
+          ADMIN_ID: ${{ vars.ADMIN_ID }}
+          STORAGE_LIMIT_MB: ${{ vars.STORAGE_LIMIT_MB || '1024' }}
+          STORAGE_WARN_MB: ${{ vars.STORAGE_WARN_MB || '800' }}
+          MAX_CLIP_SECONDS: ${{ vars.MAX_CLIP_SECONDS || '20' }}
+          MAX_JOBS: ${{ vars.MAX_JOBS || '2' }}
+        run: |
+          if [ -z "$TELOXIDE_TOKEN" ]; then
+            echo "::error::The TELOXIDE_TOKEN secret is missing from the production environment."
+            exit 1
+          fi
+          umask 077
+          # Values come from the step's environment, not the command line, so
+          # they never show up in logs.
+          cat > .env <<ENV
+          TELOXIDE_TOKEN=${TELOXIDE_TOKEN}
+          NOTIFY_BOT_TOKEN=${NOTIFY_BOT_TOKEN}
+          NOTIFY_CHAT_ID=${NOTIFY_CHAT_ID}
+          ADMIN_ID=${ADMIN_ID}
+          STORAGE_LIMIT_MB=${STORAGE_LIMIT_MB}
+          STORAGE_WARN_MB=${STORAGE_WARN_MB}
+          MAX_CLIP_SECONDS=${MAX_CLIP_SECONDS}
+          MAX_JOBS=${MAX_JOBS}
+          RUST_LOG=info
+          ENV
+          # Variables compose itself needs (image tag, data folder).
+          cat > .env.compose <<ENV
+          IMAGE=${IMAGE}
+          DATA_PATH=${DATA_PATH}
+          ENV
+
+      # The bot runs as 99:100 (Unraid's nobody:users). Docker would create a
+      # missing bind-mount folder as root, so create and own it first.
+      - name: Prepare the data folder
+        run: docker run --rm -v "$DATA_PATH:/data" busybox:1.37 chown 99:100 /data
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull and start the tested image
+        run: |
+          $COMPOSE pull
+          $COMPOSE up -d --no-build --remove-orphans
+
+      # `up -d` returns as soon as the container starts. The bot has no HTTP
+      # endpoint to health-check, but a bad token or config makes it exit at
+      # startup, so: still running, and never restarted, after 20 s.
+      - name: Check the bot stayed up
+        run: |
+          sleep 20
+          id="$($COMPOSE ps -q sound-meme-bot)"
+          state="$(docker inspect --format '{{.State.Running}} {{.RestartCount}}' "$id" 2>/dev/null || echo 'false ?')"
+          echo "running/restarts: $state"
+          if [ "$state" != "true 0" ]; then
+            $COMPOSE logs --tail 50 sound-meme-bot
+            exit 1
+          fi
+          $COMPOSE logs --tail 5 sound-meme-bot
+
+      # Keep the running image and the one before it (for a quick rollback);
+      # delete older ones so the NAS disk doesn't fill up.
+      - name: Remove old images
+        if: always()
+        run: |
+          docker images ghcr.io/fedeparg/sound-meme-bot --format '{{.Tag}}' \
+            | grep -E '^[0-9a-f]{40}$' | grep -v "^$SHA$" | tail -n +2 \
+            | xargs -r -I{} docker image rm "ghcr.io/fedeparg/sound-meme-bot:{}"
+          docker image prune -f
+
+      - name: Clean up secrets
+        if: always()
+        run: |
+          rm -f .env .env.compose
+          docker logout ghcr.io || true
