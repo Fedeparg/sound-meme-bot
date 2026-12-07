@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://t.me/BruhBoxBot"><img src="https://img.shields.io/badge/Try%20it-%40BruhBoxBot-5B2A86?style=for-the-badge&logo=telegram&logoColor=white" alt="Try it: @BruhBoxBot on Telegram"></a>
+  <a href="https://t.me/BruhBoxBot"><img src="assets/try-it.svg" alt="Try it: @BruhBoxBot on Telegram" height="48"></a>
 </p>
 
 <p align="center">

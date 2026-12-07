@@ -3,6 +3,7 @@
 - `avatar.svg`: the bot's profile picture, source of truth. Made by hand for this project (a laughing speaker with a waveform smile); no third-party artwork or logos.
 - `avatar.png`: 640x640 render of the SVG, ready to upload with BotFather's `/setuserpic`. Telegram crops avatars to a circle, so the important parts sit in the central circle.
 - `demo.svg`: the illustration at the top of the main README (send a clip, search it with `@BruhBoxBot`, tap to send). Drawn as plain SVG shapes in the avatar's colours; the chat names and messages are made up.
+- `try-it.svg`: the "Try it: @BruhBoxBot" button in the main README, linking to the bot.
 
 Re-render after editing the SVG (needs ImageMagick):
 
