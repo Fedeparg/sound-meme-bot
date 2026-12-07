@@ -156,7 +156,7 @@ impl Fft {
 
 /// Magnitude spectrogram, frame-major: `frames × BINS` values. Amplitudes are
 /// scaled so a full-scale sine reads about 0.5 in its bin.
-fn spectrogram(samples: &[f32]) -> (Vec<f32>, usize) {
+pub fn spectrogram(samples: &[f32]) -> (Vec<f32>, usize) {
     if samples.len() < FRAME {
         return (Vec::new(), 0);
     }
@@ -184,10 +184,10 @@ fn spectrogram(samples: &[f32]) -> (Vec<f32>, usize) {
 
 /// One local maximum of the spectrogram.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Peak {
-    frame: u32,
-    bin: u8,
-    mag: f32,
+pub struct Peak {
+    pub frame: u32,
+    pub bin: u8,
+    pub mag: f32,
 }
 
 /// Sliding-window maximum, written the simple way: for each position, the max
@@ -200,14 +200,9 @@ fn max_filter(src: &[f32], dst: &mut [f32], radius: usize) {
     }
 }
 
-/// Local maxima of the spectrogram, strongest `PEAKS_PER_SECOND` per second,
-/// in (frame, bin) order.
-fn find_peaks(spec: &[f32], frames: usize) -> Vec<Peak> {
-    if frames == 0 {
-        return Vec::new();
-    }
-    // A cell is a peak when it equals the maximum of its neighbourhood. The
-    // neighbourhood max is separable: first along frequency, then along time.
+/// For every cell, the maximum of its neighbourhood (`PEAK_FREQ_RADIUS` bins,
+/// `PEAK_TIME_RADIUS` frames). Separable: first along frequency, then time.
+pub fn dilate(spec: &[f32], frames: usize) -> Vec<f32> {
     let mut along_freq = vec![0.0f32; spec.len()];
     for f in 0..frames {
         max_filter(
@@ -227,6 +222,17 @@ fn find_peaks(spec: &[f32], frames: usize) -> Vec<Peak> {
             dilated[f * BINS + b] = col_max[f];
         }
     }
+    dilated
+}
+
+/// Local maxima of the spectrogram, strongest `PEAKS_PER_SECOND` per second,
+/// in (frame, bin) order.
+pub fn find_peaks(spec: &[f32], frames: usize) -> Vec<Peak> {
+    if frames == 0 {
+        return Vec::new();
+    }
+    // A cell is a peak when it equals the maximum of its neighbourhood.
+    let dilated = dilate(spec, frames);
 
     let loudest = spec[..].iter().copied().fold(0.0f32, f32::max);
     let floor = ABS_FLOOR.max(loudest * 10f32.powf(-REL_FLOOR_DB / 20.0));
@@ -274,7 +280,7 @@ fn find_peaks(spec: &[f32], frames: usize) -> Vec<Peak> {
 
 /// Pair each peak with the next few peaks within `MAX_DT` frames after it.
 /// The result is sorted and has no duplicates.
-fn landmarks_from_peaks(peaks: &[Peak]) -> Vec<Landmark> {
+pub fn landmarks_from_peaks(peaks: &[Peak]) -> Vec<Landmark> {
     let mut out = Vec::new();
     for (i, anchor) in peaks.iter().enumerate() {
         let mut paired = 0;

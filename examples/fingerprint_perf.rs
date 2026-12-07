@@ -4,6 +4,7 @@
 //!
 //!   fingerprint_perf lab <dir>                        calibration: variants vs unrelated clips
 //!   fingerprint_perf clip <file> [rounds]             cost of fingerprinting one clip
+//!   fingerprint_perf stages <file> [rounds]           time per stage: decode, FFT, dilate, peaks, hashing
 //!   fingerprint_perf seed <db> <n> <clip-dir>         fake library of n sounds (see `seed`)
 //!   fingerprint_perf search <db> <query> [rounds]     compare time: db scan, in memory, inverted index
 //!   fingerprint_perf backfill <clip-dir> <n>          fingerprint n stored sounds from disk
@@ -250,6 +251,52 @@ async fn clip(file: &str, rounds: usize) -> Result<()> {
     Ok(())
 }
 
+/// `stages`: where the time goes inside one extraction. The ffmpeg decode is a
+/// separate process; the rest are the stages of `fingerprint::fingerprint`.
+async fn stages(file: &str, rounds: usize) -> Result<()> {
+    let path = Path::new(file);
+    let samples = fingerprint::decode(path).await?;
+    let mut t: [Vec<Duration>; 6] = Default::default();
+    for _ in 0..rounds {
+        let started = Instant::now();
+        fingerprint::decode(path).await?;
+        t[0].push(started.elapsed());
+        let started = Instant::now();
+        let (spec, frames) = fingerprint::spectrogram(&samples);
+        t[1].push(started.elapsed());
+        let started = Instant::now();
+        let dilated = fingerprint::dilate(&spec, frames);
+        t[2].push(started.elapsed());
+        std::hint::black_box(&dilated);
+        let started = Instant::now();
+        // `find_peaks` repeats the dilate: subtract it below.
+        let peaks = fingerprint::find_peaks(&spec, frames);
+        t[3].push(started.elapsed());
+        let started = Instant::now();
+        let fp = fingerprint::landmarks_from_peaks(&peaks);
+        t[4].push(started.elapsed());
+        let started = Instant::now();
+        std::hint::black_box(fingerprint::fingerprint(&samples));
+        t[5].push(started.elapsed());
+        std::hint::black_box(fp);
+    }
+    let m: Vec<Duration> = t.into_iter().map(median).collect();
+    println!(
+        "{file}: {} samples, {rounds} rounds (medians)",
+        samples.len()
+    );
+    println!("  ffmpeg decode, separate process : {}", ms(m[0]));
+    println!("  window + FFT + magnitude        : {}", ms(m[1]));
+    println!("  neighbourhood max (dilate)      : {}", ms(m[2]));
+    println!(
+        "  peak selection + sort           : {}",
+        ms(m[3].saturating_sub(m[2]))
+    );
+    println!("  pairing + hash + sort/dedup     : {}", ms(m[4]));
+    println!("  fingerprint() as a whole        : {}", ms(m[5]));
+    Ok(())
+}
+
 /// Tiny deterministic PRNG (xorshift): same fake data on every run.
 struct Rng(u64);
 impl Rng {
@@ -282,7 +329,8 @@ async fn fingerprints_in(dir: &str) -> Result<Vec<(String, Vec<Landmark>)>> {
 /// scrambled (a random mask on the hash's low bits, a random time shift), so
 /// landmark counts and the spread of hash values are realistic but they
 /// match nothing. That is the honest case for timing: a scan that mostly
-/// finds no match.
+/// finds no match. With `SEED_MODE=shift` the hashes are NOT masked, so the
+/// same hash appears in many sounds: the worst case for an inverted index.
 async fn seed(db_path: &str, n: usize, dir: &str) -> Result<()> {
     let real = fingerprints_in(dir).await?;
     anyhow::ensure!(!real.is_empty(), "no audio in {dir}");
@@ -296,7 +344,13 @@ async fn seed(db_path: &str, n: usize, dir: &str) -> Result<()> {
         let fp: Vec<Landmark> = if i < real.len() {
             base.clone()
         } else {
-            let mask = (rng.next() & 0x3FFF) as u32;
+            // SEED_MODE=shift: no mask, so every hash repeats in many sounds (the
+            // skewed worst case for an inverted index). Default: flat spread.
+            let mask = if std::env::var("SEED_MODE").as_deref() == Ok("shift") {
+                0
+            } else {
+                (rng.next() & 0x3FFF) as u32
+            };
             let shift = rng.next() % 300;
             let mut v: Vec<Landmark> = base
                 .iter()
@@ -595,6 +649,8 @@ async fn main() -> Result<()> {
         ["lab", dir] => lab(dir).await,
         ["clip", file] => clip(file, 20).await,
         ["clip", file, rounds] => clip(file, rounds.parse()?).await,
+        ["stages", file] => stages(file, 50).await,
+        ["stages", file, rounds] => stages(file, rounds.parse()?).await,
         ["seed", db, n, dir] => seed(db, n.parse()?, dir).await,
         ["search", db, query] => search(db, query, 20, "db").await,
         ["search", db, query, rounds] => search(db, query, rounds.parse()?, "db").await,
