@@ -12,3 +12,6 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 teloxide = { version = "0.17", default-features = false, features = ["macros", "ctrlc_handler", "rustls"] }
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["full"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"

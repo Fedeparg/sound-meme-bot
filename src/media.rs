@@ -25,13 +25,11 @@ pub struct Probe {
 }
 
 pub async fn probe(input: &Path) -> Result<Probe> {
-    let out = run(
-        Command::new("ffprobe")
-            .args(["-v", "error", "-select_streams", "a:0"])
-            .args(["-show_entries", "stream=codec_name:format=duration"])
-            .args(["-of", "default=noprint_wrappers=1"])
-            .arg(input),
-    )
+    let out = run(Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "a:0"])
+        .args(["-show_entries", "stream=codec_name:format=duration"])
+        .args(["-of", "default=noprint_wrappers=1"])
+        .arg(input))
     .await?;
     parse_probe(&out)
 }
@@ -49,7 +47,10 @@ fn parse_probe(out: &str) -> Result<Probe> {
     }
     let audio_codec = codec.context("no audio stream found")?;
     let duration_secs = duration.context("could not read the duration")?;
-    Ok(Probe { duration_secs, audio_codec })
+    Ok(Probe {
+        duration_secs,
+        audio_codec,
+    })
 }
 
 /// Is this codec uncompressed (so worth turning into FLAC)?
@@ -59,7 +60,11 @@ pub fn is_uncompressed(codec: &str) -> bool {
 
 /// Write the first audio stream of `input` to `output` (a `.mka` path).
 pub async fn extract_original(input: &Path, output: &Path, codec: &str) -> Result<()> {
-    let audio_codec = if is_uncompressed(codec) { "flac" } else { "copy" };
+    let audio_codec = if is_uncompressed(codec) {
+        "flac"
+    } else {
+        "copy"
+    };
     run(Command::new("ffmpeg")
         .args(["-nostdin", "-y", "-v", "error", "-threads", "1"])
         .arg("-i")
@@ -85,7 +90,10 @@ pub async fn to_voice(input: &Path, output: &Path) -> Result<()> {
 
 /// Run a command with a timeout and return its stdout, or an error with stderr.
 async fn run(cmd: &mut Command) -> Result<String> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     let program = cmd.as_std().get_program().to_string_lossy().into_owned();
     let output = tokio::time::timeout(TIMEOUT, cmd.output())
         .await
@@ -105,7 +113,13 @@ mod tests {
     #[test]
     fn parses_probe_output() {
         let p = parse_probe("codec_name=aac\nduration=3.250000\n").unwrap();
-        assert_eq!(p, Probe { duration_secs: 3.25, audio_codec: "aac".into() });
+        assert_eq!(
+            p,
+            Probe {
+                duration_secs: 3.25,
+                audio_codec: "aac".into()
+            }
+        );
         assert!(parse_probe("duration=1.0\n").is_err(), "no audio stream");
     }
 
@@ -126,7 +140,14 @@ mod tests {
 
     async fn has_video(path: &Path) -> bool {
         let out = run(Command::new("ffprobe")
-            .args(["-v", "error", "-select_streams", "v", "-show_entries", "stream=index"])
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v",
+                "-show_entries",
+                "stream=index",
+            ])
             .args(["-of", "csv=p=0"])
             .arg(path))
         .await
@@ -143,10 +164,18 @@ mod tests {
         assert!((p.duration_secs - 3.0).abs() < 0.1);
 
         let original = dir.path().join("orig.mka");
-        extract_original(&wav, &original, &p.audio_codec).await.unwrap();
+        extract_original(&wav, &original, &p.audio_codec)
+            .await
+            .unwrap();
         assert_eq!(probe(&original).await.unwrap().audio_codec, "flac");
-        let (wav_len, mka_len) = (wav.metadata().unwrap().len(), original.metadata().unwrap().len());
-        assert!(mka_len < wav_len, "flac {mka_len} should beat wav {wav_len}");
+        let (wav_len, mka_len) = (
+            wav.metadata().unwrap().len(),
+            original.metadata().unwrap().len(),
+        );
+        assert!(
+            mka_len < wav_len,
+            "flac {mka_len} should beat wav {wav_len}"
+        );
 
         let voice = dir.path().join("voice.ogg");
         to_voice(&original, &voice).await.unwrap();
@@ -171,14 +200,25 @@ mod tests {
         let mkv = make_input(
             dir.path(),
             "in.mkv",
-            &["-f", "lavfi", "-i", "color=c=red:s=64x64:d=3", "-c:a", "libopus", "-c:v", "ffv1"],
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=3",
+                "-c:a",
+                "libopus",
+                "-c:v",
+                "ffv1",
+            ],
         )
         .await;
         assert!(has_video(&mkv).await);
 
         let p = probe(&mkv).await.unwrap();
         let original = dir.path().join("orig.mka");
-        extract_original(&mkv, &original, &p.audio_codec).await.unwrap();
+        extract_original(&mkv, &original, &p.audio_codec)
+            .await
+            .unwrap();
         assert!(!has_video(&original).await);
         assert_eq!(probe(&original).await.unwrap().audio_codec, "opus");
     }

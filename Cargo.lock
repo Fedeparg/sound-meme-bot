@@ -1953,6 +1953,7 @@ dependencies = [
  "dotenvy",
  "log",
  "pretty_env_logger",
+ "serde_json",
  "sqlx",
  "teloxide",
  "tempfile",

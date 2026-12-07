@@ -53,7 +53,9 @@ impl Config {
             .transpose()?; // Option<Result<T>> -> Result<Option<T>>
 
         Ok(Config {
-            data_dir: non_empty("DATA_DIR").unwrap_or_else(|| "./data".into()).into(),
+            data_dir: non_empty("DATA_DIR")
+                .unwrap_or_else(|| "./data".into())
+                .into(),
             storage_limit_bytes: limit_mb * MB,
             storage_warn_bytes: warn_mb * MB,
             notify,
@@ -95,7 +97,10 @@ where
     T::Err: std::error::Error + Send + Sync + 'static,
 {
     match non_empty(key) {
-        Some(v) => v.trim().parse().with_context(|| format!("{key} is not valid: {v:?}")),
+        Some(v) => v
+            .trim()
+            .parse()
+            .with_context(|| format!("{key} is not valid: {v:?}")),
         None => Ok(default),
     }
 }

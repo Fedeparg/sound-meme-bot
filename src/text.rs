@@ -19,7 +19,9 @@ pub fn parse_labels(input: &str) -> Option<Labels> {
 
     for word in input.split_whitespace() {
         if let Some(tag) = word.strip_prefix('#') {
-            let tag = tag.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+            let tag = tag
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase();
             if !tag.is_empty() && !tags.contains(&tag) {
                 tags.push(tag);
             }
@@ -36,7 +38,10 @@ pub fn parse_labels(input: &str) -> Option<Labels> {
     if title.is_empty() {
         return None;
     }
-    Some(Labels { title: truncate_chars(&title, MAX_TITLE_CHARS), tags })
+    Some(Labels {
+        title: truncate_chars(&title, MAX_TITLE_CHARS),
+        tags,
+    })
 }
 
 /// Lowercase and strip common accents, so "Canción" matches "cancion".
@@ -81,9 +86,17 @@ pub fn saved_caption(id: i64, title: &str, tags: &str) -> String {
     let tags = if tags.is_empty() {
         String::new()
     } else {
-        format!("\n{}", tags.split(' ').map(|t| format!("#{t}")).collect::<Vec<_>>().join(" "))
+        format!(
+            "\n{}",
+            tags.split(' ')
+                .map(|t| format!("#{t}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
     };
-    format!("✅ Saved as sound #{id}: {title}{tags}\n\nReply to this message with a new title and #tags to rename it.")
+    format!(
+        "✅ Saved as sound #{id}: {title}{tags}\n\nReply to this message with a new title and #tags to rename it."
+    )
 }
 
 #[cfg(test)]

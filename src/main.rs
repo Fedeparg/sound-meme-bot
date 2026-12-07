@@ -1,3 +1,80 @@
-fn main() {
-    println!("Hello, world!");
+mod bot;
+mod commands;
+mod config;
+mod db;
+mod jobs;
+mod media;
+mod status;
+mod storage;
+mod text;
+
+use std::sync::Arc;
+
+use anyhow::Context;
+use teloxide::{prelude::*, utils::command::BotCommands};
+
+use crate::{commands::Command, config::Config, jobs::Queue, status::ChatActivity};
+
+/// Everything handlers need, cloned into each one. Each field is cheap to
+/// clone: the pool and the `Arc`s are just reference-counted pointers.
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: sqlx::SqlitePool,
+    pub cfg: Arc<Config>,
+    pub queue: Queue,
+    pub activity: ChatActivity,
+    /// Serializes "check budget + store file + insert row".
+    pub save_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok(); // .env is optional (Docker passes real env vars)
+    pretty_env_logger::init_timed();
+
+    let cfg = Config::from_env()?;
+    let token =
+        std::env::var("TELOXIDE_TOKEN").context("TELOXIDE_TOKEN is not set (see .env.example)")?;
+
+    tokio::fs::create_dir_all(&cfg.data_dir).await?;
+    // Leftovers from a crash mid-job are useless: start with an empty scratch dir.
+    let _ = tokio::fs::remove_dir_all(cfg.work_dir()).await;
+    let pool = db::connect(&cfg.database_path()).await?;
+
+    let state = AppState {
+        pool,
+        queue: Queue::new(cfg.max_jobs),
+        cfg: Arc::new(cfg),
+        activity: ChatActivity::default(),
+        save_lock: Arc::default(),
+    };
+
+    let bot = Bot::new(token);
+    bot.set_my_commands(Command::bot_commands()).await?;
+    log::info!("Starting @{}", bot.get_me().await?.username());
+
+    // Routing: inline queries anywhere; messages only in private chats with the bot.
+    let handler = dptree::entry()
+        .branch(Update::filter_inline_query().endpoint(bot::on_inline))
+        .branch(
+            Update::filter_message()
+                .filter(|m: Message| m.chat.is_private())
+                .inspect(|m: Message, s: AppState| s.activity.user_wrote(m.chat.id, m.id))
+                .branch(
+                    dptree::entry()
+                        .filter_command::<Command>()
+                        .endpoint(bot::on_command),
+                )
+                .endpoint(bot::on_message),
+        );
+
+    Dispatcher::builder(bot, handler)
+        .dependencies(dptree::deps![state])
+        .default_handler(|_| async {}) // ignore updates we don't handle
+        .error_handler(LoggingErrorHandler::with_custom_text("handler error"))
+        .enable_ctrlc_handler()
+        .build()
+        .dispatch()
+        .await;
+    Ok(())
 }
