@@ -4,6 +4,7 @@
 //!
 //!   fingerprint_perf lab <dir>                        calibration: variants vs unrelated clips
 //!   fingerprint_perf clip <file> [rounds]             cost of fingerprinting one clip
+//!   fingerprint_perf job <file> [rounds]              a whole job's ffmpeg work, fingerprint included: separate decode vs the samples output
 //!   fingerprint_perf stages <file> [rounds]           time per stage: decode, FFT, dilate, peaks, hashing
 //!   fingerprint_perf seed <db> <n> <clip-dir>         fake library of n sounds (see `seed`)
 //!   fingerprint_perf search <db> <query> [rounds]     compare time: db scan, in memory, inverted index
@@ -17,6 +18,8 @@
 mod db;
 #[path = "../src/fingerprint.rs"]
 mod fingerprint;
+#[path = "../src/media.rs"]
+mod media;
 #[path = "../src/similar.rs"]
 mod similar;
 #[path = "../src/text.rs"]
@@ -294,6 +297,47 @@ async fn stages(file: &str, rounds: usize) -> Result<()> {
     );
     println!("  pairing + hash + sort/dedup     : {}", ms(m[4]));
     println!("  fingerprint() as a whole        : {}", ms(m[5]));
+    Ok(())
+}
+
+/// `job`: the media work of one upload, as the bot did it before (original +
+/// voice in one ffmpeg run, then a second ffmpeg to decode for the
+/// fingerprint) and as it does now (the samples are a third output of the
+/// first run). Same input, same limits, CPU of this process plus ffmpeg.
+async fn job(file: &str, rounds: usize) -> Result<()> {
+    let input = Path::new(file);
+    let dir = std::env::temp_dir().join("fp-job");
+    std::fs::create_dir_all(&dir)?;
+    let (original, voice, raw) = (dir.join("o.mka"), dir.join("v.ogg"), dir.join("fp.pcm"));
+    let codec = media::probe(input).await?.audio_codec;
+    for mode in [
+        "before: 2 outputs + separate decode",
+        "after: 3 outputs, one run",
+    ] {
+        let new = mode.starts_with("after");
+        let (mut wall, before) = (Vec::new(), [rusage(0), rusage(-1)]);
+        let mut landmarks = 0;
+        for _ in 0..rounds {
+            let t = Instant::now();
+            let fp = if new {
+                let pcm = media::Pcm {
+                    path: &raw,
+                    rate: fingerprint::SAMPLE_RATE as u32,
+                };
+                media::extract_for_job(input, &original, Some(&voice), &codec, None, pcm).await?;
+                fingerprint::fingerprint_pcm(&raw).await?
+            } else {
+                media::extract_original_and_voice(input, &original, &voice, &codec, None).await?;
+                fingerprint::fingerprint_file(&original).await?
+            };
+            wall.push(t.elapsed());
+            landmarks = fp.len();
+        }
+        println!("{file} - {mode}: {landmarks} landmarks");
+        println!("  wall per job (median): {}", ms(median(wall)));
+        report_cpu(before, rounds as u32);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
 
@@ -649,6 +693,8 @@ async fn main() -> Result<()> {
         ["lab", dir] => lab(dir).await,
         ["clip", file] => clip(file, 20).await,
         ["clip", file, rounds] => clip(file, rounds.parse()?).await,
+        ["job", file] => job(file, 40).await,
+        ["job", file, rounds] => job(file, rounds.parse()?).await,
         ["stages", file] => stages(file, 50).await,
         ["stages", file, rounds] => stages(file, rounds.parse()?).await,
         ["seed", db, n, dir] => seed(db, n.parse()?, dir).await,
