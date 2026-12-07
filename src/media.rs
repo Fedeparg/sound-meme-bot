@@ -6,7 +6,8 @@
 //!   opus...) is stream-copied: no re-encode, no quality loss. Uncompressed PCM
 //!   (wav) is turned into FLAC: lossless and about half the size. Given a
 //!   `Cut`, only that slice is kept (see `extract_original` for how it's cut).
-//! - `to_voice`: mono 48 kHz Opus in OGG, the format Telegram voice messages need.
+//! - `extract_original_and_voice`: the same, plus a mono 48 kHz Opus OGG (the
+//!   format Telegram voice messages need) from the same ffmpeg run.
 //!
 //! Arguments are passed with `Command::arg`, never through a shell, so a weird
 //! file name can't inject commands. Every run has a timeout and is killed if
@@ -103,19 +104,9 @@ pub fn original_codec_args(codec: &str, sliced: bool) -> &'static [&'static str]
     }
 }
 
-/// Write the first audio stream of `input` to `output` (a `.mka` path),
-/// optionally only the slice `cut`.
-pub async fn extract_original(
-    input: &Path,
-    output: &Path,
-    codec: &str,
-    cut: Option<Cut>,
-) -> Result<()> {
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-nostdin", "-y", "-v", "error", "-threads", "1"])
-        .args(LOCAL_FILES_ONLY)
-        .arg("-i")
-        .arg(input);
+/// `-ss`/`-t` for one output. Output options apply to the NEXT output file
+/// only, so with two outputs they must be repeated for each.
+fn cut_args(cmd: &mut Command, cut: Option<Cut>) {
     if let Some(cut) = cut {
         // These go AFTER `-i` (cutting the output) on purpose. Measured with
         // 10 s files cut at 2.3 s for 3 s: with `-ss` before `-i`, stream copy
@@ -129,25 +120,73 @@ pub async fn extract_original(
             .arg("-t")
             .arg(format!("{:.3}", cut.length_secs));
     }
-    run(cmd
-        .args(["-map", "0:a:0", "-vn", "-sn", "-dn"])
+}
+
+/// Output 1: the original audio (first audio stream, no video) as `.mka`.
+fn original_output(cmd: &mut Command, output: &Path, codec: &str, cut: Option<Cut>) {
+    cut_args(cmd, cut);
+    cmd.args(["-map", "0:a:0", "-vn", "-sn", "-dn"])
         .args(original_codec_args(codec, cut.is_some()))
-        .arg(output))
-    .await?;
+        .arg(output);
+}
+
+/// Output 2: mono 48 kHz Opus in OGG, the format Telegram voice messages need.
+fn voice_output(cmd: &mut Command, output: &Path, cut: Option<Cut>) {
+    cut_args(cmd, cut);
+    cmd.args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "48000"])
+        .args(["-c:a", "libopus", "-b:a", "64k", "-f", "ogg"])
+        .arg(output);
+}
+
+fn ffmpeg_input(input: &Path) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-y", "-v", "error", "-threads", "1"])
+        .args(LOCAL_FILES_ONLY)
+        .arg("-i")
+        .arg(input);
+    cmd
+}
+
+/// Write the first audio stream of `input` to `output` (a `.mka` path),
+/// optionally only the slice `cut`.
+pub async fn extract_original(
+    input: &Path,
+    output: &Path,
+    codec: &str,
+    cut: Option<Cut>,
+) -> Result<()> {
+    let mut cmd = ffmpeg_input(input);
+    original_output(&mut cmd, output, codec, cut);
+    run(&mut cmd).await?;
     Ok(())
 }
 
-/// Convert anything with audio into an OGG/Opus voice file.
+/// The original (`.mka`) AND the OGG/Opus voice in ONE ffmpeg run with two
+/// outputs. Each ffmpeg start costs about 30 ms of CPU (loading its libraries,
+/// opening and demuxing the input), so doing both in one run saves a whole
+/// process per job. Both outputs get the same `cut`, taken from `input`.
+pub async fn extract_original_and_voice(
+    input: &Path,
+    original: &Path,
+    voice: &Path,
+    codec: &str,
+    cut: Option<Cut>,
+) -> Result<()> {
+    let mut cmd = ffmpeg_input(input);
+    original_output(&mut cmd, original, codec, cut);
+    voice_output(&mut cmd, voice, cut);
+    run(&mut cmd).await?;
+    Ok(())
+}
+
+/// Convert anything with audio into an OGG/Opus voice file. The bot itself
+/// now makes the voice together with the original; this single-output form
+/// stays as the simple reference the tests compare against.
+#[cfg(test)]
 pub async fn to_voice(input: &Path, output: &Path) -> Result<()> {
-    run(Command::new("ffmpeg")
-        .args(["-nostdin", "-y", "-v", "error", "-threads", "1"])
-        .args(LOCAL_FILES_ONLY)
-        .arg("-i")
-        .arg(input)
-        .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "48000"])
-        .args(["-c:a", "libopus", "-b:a", "64k", "-f", "ogg"])
-        .arg(output))
-    .await?;
+    let mut cmd = ffmpeg_input(input);
+    voice_output(&mut cmd, output, None);
+    run(&mut cmd).await?;
     Ok(())
 }
 
@@ -917,6 +956,87 @@ mod tests {
             .unwrap();
         assert!(!has_video(&out).await);
         assert!((probe(&out).await.unwrap().duration_secs - 3.0).abs() < 0.1);
+    }
+
+    // ---- original + voice in one ffmpeg run ----
+
+    #[tokio::test]
+    async fn one_run_writes_both_outputs_like_two_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = make_input(dir.path(), "in.wav", &[]).await;
+        let p = probe(&wav).await.unwrap();
+        let (original, voice) = (dir.path().join("o.mka"), dir.path().join("v.ogg"));
+        extract_original_and_voice(&wav, &original, &voice, &p.audio_codec, None)
+            .await
+            .unwrap();
+        // Same results as the separate steps: WAV becomes FLAC, voice is mono 48 kHz Opus.
+        assert_eq!(probe(&original).await.unwrap().audio_codec, "flac");
+        let v = probe(&voice).await.unwrap();
+        assert_eq!(v.audio_codec, "opus");
+        assert!((v.duration_secs - 3.0).abs() < 0.1);
+        assert_eq!(audio_prop(&voice, "channels").await, "1");
+        assert_eq!(audio_prop(&voice, "sample_rate").await, "48000");
+    }
+
+    #[tokio::test]
+    async fn one_run_cuts_both_outputs_to_the_same_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = Cut {
+            start_secs: 2.3,
+            length_secs: 3.0,
+        };
+        for (name, enc) in [
+            ("a.ogg", vec!["-c:a", "libopus"]),
+            ("a.mp3", vec!["-c:a", "libmp3lame"]),
+            ("a.wav", vec![]),
+        ] {
+            let input = tone_10s(dir.path(), name, &enc).await;
+            let p = probe(&input).await.unwrap();
+            let (original, voice) = (input.with_extension("o.mka"), input.with_extension("v.ogg"));
+            extract_original_and_voice(&input, &original, &voice, &p.audio_codec, Some(cut))
+                .await
+                .unwrap();
+            for out in [&original, &voice] {
+                let got = probe(out).await.unwrap().duration_secs;
+                assert!((got - 3.0).abs() < 0.1, "{name} {out:?}: got {got}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_run_drops_video_from_both_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("v.mp4");
+        run(Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error"])
+            .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=6"])
+            .args(["-f", "lavfi", "-i", "color=c=red:s=64x64:d=6"])
+            .args(["-c:a", "aac", "-c:v", "libx264", "-shortest"])
+            .arg(&mp4))
+        .await
+        .unwrap();
+        let (original, voice) = (dir.path().join("o.mka"), dir.path().join("v.ogg"));
+        extract_original_and_voice(&mp4, &original, &voice, "aac", None)
+            .await
+            .unwrap();
+        assert!(!has_video(&original).await);
+        assert!(!has_video(&voice).await);
+    }
+
+    #[tokio::test]
+    async fn one_run_fails_cleanly_when_the_input_has_no_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.bin");
+        std::fs::write(&junk, b"not media at all").unwrap();
+        let r = extract_original_and_voice(
+            &junk,
+            &dir.path().join("o.mka"),
+            &dir.path().join("v.ogg"),
+            "mp3",
+            None,
+        )
+        .await;
+        assert!(r.is_err());
     }
 
     #[tokio::test]
