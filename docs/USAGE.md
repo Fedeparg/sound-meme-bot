@@ -163,7 +163,8 @@ If your new sound is very similar to one or more saved sounds, the bot:
 1. sends you the existing sound(s) (up to 3, marked "almost identical", "very
    similar" or "similar"), so you can listen to them;
 2. sends your new sound with two buttons: **✅ Keep mine** (it is saved like
-   any other) or **🗑️ Discard** (it is deleted);
+   any other) or **🗑️ Discard** (it is deleted, and so is its message in
+   the chat: it was never added to the library);
 3. reminds you, politely, that one person runs this bot on their own computer
    and storage, so please don't re-add sounds that already exist.
 

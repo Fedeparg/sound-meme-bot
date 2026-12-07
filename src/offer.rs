@@ -6,7 +6,8 @@
 //!
 //! - **Keep mine**: saved like any other sound (the budget and exact-duplicate
 //!   checks run again, under the save lock).
-//! - **Discard**: the audio is deleted.
+//! - **Discard**: the audio is deleted, and so is the voice message we sent
+//!   for it (or, if Telegram refuses, its caption says it was discarded).
 //!
 //! The user can only ever keep or discard *their own* new sound. Nothing here
 //! replaces or removes a saved sound, and only the user who sent the new
@@ -257,8 +258,18 @@ pub async fn on_callback(bot: TgBot, q: CallbackQuery, state: AppState) -> Handl
     let reply = match choice {
         Choice::Discard => {
             let _ = tokio::fs::remove_file(&audio).await;
-            toast("Discarded").await;
-            DISCARDED.to_string()
+            toast(DISCARDED).await;
+            // Leave nothing behind: the new sound's voice message goes too, so
+            // the chat does not look as if it had been saved. If Telegram
+            // refuses (bots can't delete messages older than 48 hours), the
+            // caption says it was discarded instead.
+            match bot.delete_message(chat, message).await {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    log::info!("could not delete discarded sound {id}'s message: {e}");
+                    DISCARDED.to_string()
+                }
+            }
         }
         Choice::Keep => {
             let labels = p.labels();
@@ -514,10 +525,41 @@ mod tests {
             0
         );
         assert_eq!(sounds(&state).await, 0, "nothing was saved");
+        let deleted = fake.calls_to("deleteMessage");
+        assert_eq!(deleted.len(), 1, "its voice message is removed");
+        assert!(deleted[0].contains("\"message_id\":7"), "{deleted:?}");
+        assert!(
+            fake.calls_to("editMessageCaption").is_empty(),
+            "nothing left to edit"
+        );
+        let toasts = fake.calls_to("answerCallbackQuery");
+        assert_eq!(toasts.len(), 1);
+        assert!(toasts[0].contains("Discarded"), "{toasts:?}");
+    }
+
+    #[tokio::test]
+    async fn discard_says_so_in_the_caption_if_the_message_cannot_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = fake_telegram(&["deleteMessage"]).await;
+        let state = state_in(dir.path(), "10").await;
+        let id = waiting(&state, "u1", 100).await;
+        on_callback(
+            bot_for(&fake),
+            tap(OWNER, &format!("drop:{id}")),
+            state.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(!pending_file(&state, "u1").exists(), "still deleted");
+        assert_eq!(
+            similar::pending_count(&state.pool, OWNER as i64)
+                .await
+                .unwrap(),
+            0
+        );
         let edits = fake.calls_to("editMessageCaption");
         assert_eq!(edits.len(), 1);
         assert!(edits[0].contains("Discarded"), "{edits:?}");
-        assert_eq!(fake.calls_to("answerCallbackQuery").len(), 1);
     }
 
     #[tokio::test]
