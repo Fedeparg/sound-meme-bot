@@ -4,7 +4,8 @@
 //! - `extract_original`: keep the original audio, minus video, in a `.mka`
 //!   (Matroska audio accepts any codec). Already-compressed audio (mp3, aac,
 //!   opus...) is stream-copied: no re-encode, no quality loss. Uncompressed PCM
-//!   (wav) is turned into FLAC: lossless and about half the size.
+//!   (wav) is turned into FLAC: lossless and about half the size. Given a
+//!   `Cut`, only that slice is kept (see `extract_original` for how it's cut).
 //! - `to_voice`: mono 48 kHz Opus in OGG, the format Telegram voice messages need.
 //!
 //! Arguments are passed with `Command::arg`, never through a shell, so a weird
