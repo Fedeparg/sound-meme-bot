@@ -2,13 +2,30 @@
 //! bot). It reuses the bot's own module through `#[path]`, so it measures the
 //! real code, not a copy.
 //!
-//!   cargo run --release --example fingerprint_perf -- lab <dir>
+//!   fingerprint_perf lab <dir>                        calibration: variants vs unrelated clips
+//!   fingerprint_perf clip <file> [rounds]             cost of fingerprinting one clip
+//!   fingerprint_perf seed <db> <n> <clip-dir>         fake library of n sounds (see `seed`)
+//!   fingerprint_perf search <db> <query> [rounds]     compare time: db scan, in memory, inverted index
+//!   fingerprint_perf backfill <clip-dir> <n>          fingerprint n stored sounds from disk
+//!
+//! Run it in Docker with the production limits: see docs/DEVELOPMENT.md
+//! ("Profiling the similarity check") and `examples/fingerprint_perf.Dockerfile`.
 #![allow(dead_code)]
 
+#[path = "../src/db.rs"]
+mod db;
 #[path = "../src/fingerprint.rs"]
 mod fingerprint;
+#[path = "../src/similar.rs"]
+mod similar;
+#[path = "../src/text.rs"]
+mod text;
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use fingerprint::{Landmark, compare};
@@ -101,6 +118,412 @@ async fn lab(dir: &str) -> Result<()> {
     Ok(())
 }
 
+// ---------- measuring ----------
+
+/// Total CPU time of this container so far (all processes, ffmpeg included),
+/// from the cgroup. `None` outside a cgroup-v2 container.
+fn cgroup_cpu() -> Option<Duration> {
+    let stat = std::fs::read_to_string("/sys/fs/cgroup/cpu.stat").ok()?;
+    let usec = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("usage_usec "))?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_micros(usec))
+}
+
+/// Peak memory of the whole container so far (includes ffmpeg and page cache).
+fn cgroup_peak_mb() -> Option<f64> {
+    let b: f64 = std::fs::read_to_string("/sys/fs/cgroup/memory.peak")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(b / 1048576.0)
+}
+
+/// Peak resident memory of this process alone (Linux).
+fn rss_peak_mb() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: f64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kb / 1024.0)
+}
+
+fn report_memory() {
+    println!(
+        "peak memory: process {} MB, whole container (incl. ffmpeg, page cache) {} MB",
+        rss_peak_mb().map_or("?".into(), |v| format!("{v:.1}")),
+        cgroup_peak_mb().map_or("?".into(), |v| format!("{v:.1}")),
+    );
+}
+
+fn median(mut v: Vec<Duration>) -> Duration {
+    v.sort();
+    v[v.len() / 2]
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.2} ms", d.as_secs_f64() * 1000.0)
+}
+
+/// `clip`: wall time of ffmpeg decode and of the fingerprint itself, CPU time
+/// of the whole container per round, and peak memory.
+async fn clip(file: &str, rounds: usize) -> Result<()> {
+    let path = Path::new(file);
+    let (mut decode_t, mut fp_t) = (Vec::new(), Vec::new());
+    let mut landmarks = 0;
+    let (cpu0, wall0) = (cgroup_cpu(), Instant::now());
+    for _ in 0..rounds {
+        let t = Instant::now();
+        let samples = fingerprint::decode(path).await?;
+        decode_t.push(t.elapsed());
+        let t = Instant::now();
+        let fp = tokio::task::spawn_blocking(move || fingerprint::fingerprint(&samples)).await?;
+        fp_t.push(t.elapsed());
+        landmarks = fp.len();
+    }
+    let wall = wall0.elapsed();
+    println!("{file}: {rounds} rounds, {landmarks} landmarks");
+    println!("  ffmpeg decode (wall, median): {}", ms(median(decode_t)));
+    println!("  fingerprint   (wall, median): {}", ms(median(fp_t)));
+    if let (Some(a), Some(b)) = (cpu0, cgroup_cpu()) {
+        println!(
+            "  CPU time per round, whole container: {} (wall per round {})",
+            ms((b - a) / rounds as u32),
+            ms(wall / rounds as u32)
+        );
+    }
+    report_memory();
+    Ok(())
+}
+
+/// Tiny deterministic PRNG (xorshift): same fake data on every run.
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+async fn fingerprints_in(dir: &str) -> Result<Vec<(String, Vec<Landmark>)>> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for f in files {
+        let fp = fingerprint::fingerprint_file(&f).await?;
+        if !fp.is_empty() {
+            out.push((f.file_name().unwrap().to_string_lossy().into_owned(), fp));
+        }
+    }
+    Ok(out)
+}
+
+/// `seed`: a database of `n` fake sounds. The first sounds carry the real
+/// fingerprints of the clips in `dir`; the rest are those same fingerprints
+/// scrambled (a random mask on the hash's low bits, a random time shift), so
+/// landmark counts and the spread of hash values are realistic but they
+/// match nothing. That is the honest case for timing: a scan that mostly
+/// finds no match.
+async fn seed(db_path: &str, n: usize, dir: &str) -> Result<()> {
+    let real = fingerprints_in(dir).await?;
+    anyhow::ensure!(!real.is_empty(), "no audio in {dir}");
+    let _ = std::fs::remove_file(db_path);
+    let pool = db::connect(Path::new(db_path)).await?;
+    let mut rng = Rng(0x9E3779B97F4A7C15);
+    let mut tx = pool.begin().await?;
+    let mut total = 0usize;
+    for i in 0..n {
+        let base = &real[i % real.len()].1;
+        let fp: Vec<Landmark> = if i < real.len() {
+            base.clone()
+        } else {
+            let mask = (rng.next() & 0x3FFF) as u32;
+            let shift = rng.next() % 300;
+            let mut v: Vec<Landmark> = base
+                .iter()
+                .map(|&l| (((l >> 32) as u32 ^ mask) as u64) << 32 | ((l as u32) as u64 + shift))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        total += fp.len();
+        let id = db::insert(
+            &mut *tx,
+            &db::NewSound {
+                labels: text::Labels {
+                    title: format!("sound {i}"),
+                    tags: vec![],
+                },
+                voice_file_id: format!("v{i}"),
+                voice_unique_id: format!("vu{i}"),
+                source_unique_id: format!("s{i}"),
+                original_path: format!("originals/s{i}.mka"),
+                original_bytes: 50_000,
+                duration_secs: 3.0,
+                added_by: 1,
+            },
+        )
+        .await?;
+        similar::store_fingerprint(&mut *tx, id, &fp).await?;
+    }
+    tx.commit().await?;
+    println!(
+        "seeded {n} sounds, {} landmarks on average ({} real clips as models), db {:.1} MB",
+        total / n,
+        real.len(),
+        std::fs::metadata(db_path)?.len() as f64 / 1048576.0
+    );
+    Ok(())
+}
+
+/// A minimal inverted index: hash -> every (sound, frame) that has it.
+/// Built here only to measure the alternative to scanning; the bot has none.
+struct Index {
+    by_hash: HashMap<u32, Vec<(u32, u32)>>,
+}
+
+impl Index {
+    fn build(sounds: &[(i64, Vec<Landmark>)]) -> Self {
+        let mut by_hash: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        for (id, fp) in sounds {
+            for &l in fp {
+                by_hash
+                    .entry((l >> 32) as u32)
+                    .or_default()
+                    .push((*id as u32, l as u32));
+            }
+        }
+        Index { by_hash }
+    }
+
+    /// Votes per (sound, time offset); the best is the winner.
+    fn query(&self, fp: &[Landmark]) -> Option<(u32, u32)> {
+        let mut votes: HashMap<(u32, i64), u32> = HashMap::new();
+        for &l in fp {
+            if let Some(hits) = self.by_hash.get(&((l >> 32) as u32)) {
+                for &(id, t) in hits {
+                    *votes.entry((id, t as i64 - (l as u32) as i64)).or_default() += 1;
+                }
+            }
+        }
+        votes
+            .into_iter()
+            .max_by_key(|&(_, v)| v)
+            .map(|((id, _), v)| (id, v))
+    }
+}
+
+/// `search`: how long checking one new clip against the whole library takes.
+async fn search(db_path: &str, query: &str, rounds: usize, mode: &str) -> Result<()> {
+    let pool = db::connect(Path::new(db_path)).await?;
+    let fp = fingerprint::fingerprint_file(Path::new(query)).await?;
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM fingerprints")
+        .fetch_one(&pool)
+        .await?;
+    println!(
+        "query {query}: {} landmarks; library: {n} sounds, mode {mode}",
+        fp.len()
+    );
+
+    let timed = |label: &str, times: Vec<Duration>| {
+        println!(
+            "  {label:<46} median {:>9}  (min {}, max {})",
+            ms(median(times.clone())),
+            ms(*times.iter().min().unwrap()),
+            ms(*times.iter().max().unwrap())
+        );
+    };
+    let (cpu0, wall0) = (cgroup_cpu(), Instant::now());
+    match mode {
+        // What the bot does: read blobs in batches of 1000, compare each batch on a blocking thread.
+        "db" => {
+            let mut times = Vec::new();
+            let mut found = Vec::new();
+            for _ in 0..rounds {
+                let t = Instant::now();
+                found = similar::find_similar_ids(&pool, &fp, 3).await?;
+                times.push(t.elapsed());
+            }
+            timed("find_similar_ids (read from SQLite + compare)", times);
+            println!(
+                "  best matches: {:?}",
+                found.iter().map(|f| (f.0, f.1.aligned)).collect::<Vec<_>>()
+            );
+
+            let mut load = Vec::new();
+            let mut rows = Vec::new();
+            for _ in 0..rounds {
+                let t = Instant::now();
+                rows = sqlx::query_as::<_, (i64, Vec<u8>)>(
+                    "SELECT sound_id, landmarks FROM fingerprints",
+                )
+                .fetch_all(&pool)
+                .await?;
+                load.push(t.elapsed());
+            }
+            timed("  of which reading every blob", load);
+            let mut cmp = Vec::new();
+            for _ in 0..rounds {
+                let t = Instant::now();
+                let hits = similar::scan_batch(&fp, &rows);
+                cmp.push(t.elapsed());
+                std::hint::black_box(hits);
+            }
+            timed("  of which blob decode + compare (one thread)", cmp);
+            let bytes: usize = rows.iter().map(|r| r.1.len()).sum();
+            println!("  all blobs: {:.1} MB", bytes as f64 / 1048576.0);
+        }
+        // Everything already decoded in memory: what a cache would cost per check.
+        "mem" => {
+            let rows: Vec<(i64, Vec<u8>)> =
+                sqlx::query_as("SELECT sound_id, landmarks FROM fingerprints")
+                    .fetch_all(&pool)
+                    .await?;
+            let t = Instant::now();
+            let all: Vec<(i64, Vec<Landmark>)> = rows
+                .iter()
+                .map(|(id, b)| (*id, fingerprint::from_blob(b).unwrap()))
+                .collect();
+            println!(
+                "  decoded {} sounds into memory in {}",
+                all.len(),
+                ms(t.elapsed())
+            );
+            drop(rows);
+            let mut times = Vec::new();
+            for _ in 0..rounds {
+                let t = Instant::now();
+                let hits: usize = all
+                    .iter()
+                    .filter(|(_, o)| compare(&fp, o).is_similar())
+                    .count();
+                times.push(t.elapsed());
+                std::hint::black_box(hits);
+            }
+            timed("compare against every sound, all in memory", times);
+        }
+        // Inverted index: build once, then one lookup per landmark of the query.
+        "index" => {
+            let rows: Vec<(i64, Vec<u8>)> =
+                sqlx::query_as("SELECT sound_id, landmarks FROM fingerprints")
+                    .fetch_all(&pool)
+                    .await?;
+            let all: Vec<(i64, Vec<Landmark>)> = rows
+                .iter()
+                .map(|(id, b)| (*id, fingerprint::from_blob(b).unwrap()))
+                .collect();
+            drop(rows);
+            let t = Instant::now();
+            let index = Index::build(&all);
+            println!(
+                "  built index of {} distinct hashes in {}",
+                index.by_hash.len(),
+                ms(t.elapsed())
+            );
+            let mut times = Vec::new();
+            let mut best = None;
+            for _ in 0..rounds {
+                let t = Instant::now();
+                best = index.query(&fp);
+                times.push(t.elapsed());
+            }
+            timed("one query through the index", times);
+            println!("  best: {best:?}");
+        }
+        other => anyhow::bail!("unknown mode {other:?} (db, mem, index)"),
+    }
+    if let (Some(a), Some(b)) = (cpu0, cgroup_cpu()) {
+        println!(
+            "  container CPU for the whole run: {} (wall {})",
+            ms(b - a),
+            ms(wall0.elapsed())
+        );
+    }
+    report_memory();
+    Ok(())
+}
+
+/// `backfill`: `n` sounds whose originals are hard links to the clips in
+/// `dir` (so no disk is used), fingerprinted by the real backfill code.
+async fn backfill(dir: &str, n: usize) -> Result<()> {
+    let data = PathBuf::from("/data/backfill");
+    let _ = std::fs::remove_dir_all(&data);
+    std::fs::create_dir_all(data.join("originals"))?;
+    let clips: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    anyhow::ensure!(!clips.is_empty(), "no audio in {dir}");
+    let pool = db::connect(&data.join("sounds.db")).await?;
+    let mut tx = pool.begin().await?;
+    for i in 0..n {
+        std::fs::hard_link(
+            &clips[i % clips.len()],
+            data.join(format!("originals/s{i}.mka")),
+        )
+        .or_else(|_| {
+            std::fs::copy(
+                &clips[i % clips.len()],
+                data.join(format!("originals/s{i}.mka")),
+            )
+            .map(|_| ())
+        })?;
+        db::insert(
+            &mut *tx,
+            &db::NewSound {
+                labels: text::Labels {
+                    title: format!("s{i}"),
+                    tags: vec![],
+                },
+                voice_file_id: format!("v{i}"),
+                voice_unique_id: format!("vu{i}"),
+                source_unique_id: format!("s{i}"),
+                original_path: format!("originals/s{i}.mka"),
+                original_bytes: 50_000,
+                duration_secs: 3.0,
+                added_by: 1,
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
+
+    let gate = tokio::sync::Semaphore::new(1);
+    let (cpu0, wall0) = (cgroup_cpu(), Instant::now());
+    let report = similar::backfill(&pool, &data, &gate).await?;
+    let wall = wall0.elapsed();
+    println!("backfill of {n} sounds: {report:?}");
+    println!(
+        "  wall {:.1} s = {} per sound",
+        wall.as_secs_f64(),
+        ms(wall / n as u32)
+    );
+    if let (Some(a), Some(b)) = (cpu0, cgroup_cpu()) {
+        println!(
+            "  CPU time (whole container) {:.1} s = {} per sound",
+            (b - a).as_secs_f64(),
+            ms((b - a) / n as u32)
+        );
+    }
+    report_memory();
+    let _ = std::fs::remove_dir_all(&data);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -111,8 +534,15 @@ async fn main() -> Result<()> {
         .as_slice()
     {
         ["lab", dir] => lab(dir).await,
+        ["clip", file] => clip(file, 20).await,
+        ["clip", file, rounds] => clip(file, rounds.parse()?).await,
+        ["seed", db, n, dir] => seed(db, n.parse()?, dir).await,
+        ["search", db, query] => search(db, query, 20, "db").await,
+        ["search", db, query, rounds] => search(db, query, rounds.parse()?, "db").await,
+        ["search", db, query, rounds, mode] => search(db, query, rounds.parse()?, mode).await,
+        ["backfill", dir, n] => backfill(dir, n.parse()?).await,
         _ => {
-            eprintln!("usage: fingerprint_perf lab <dir>");
+            eprintln!("usage: see the top of examples/fingerprint_perf.rs");
             std::process::exit(2);
         }
     }
