@@ -143,6 +143,50 @@ fn cgroup_peak_mb() -> Option<f64> {
     Some(b / 1048576.0)
 }
 
+/// CPU time and peak memory of this process (`who` = 0) or of the children
+/// it has waited for, i.e. ffmpeg (`who` = -1). Linux only: `getrusage(2)`.
+#[cfg(target_os = "linux")]
+fn rusage(who: i32) -> Option<(Duration, f64)> {
+    unsafe extern "C" {
+        fn getrusage(who: i32, usage: *mut [i64; 18]) -> i32;
+    }
+    // struct rusage = 2 timevals, then 14 longs, of which the first is ru_maxrss in kB.
+    let mut r = [0i64; 18];
+    if unsafe { getrusage(who, &mut r) } != 0 {
+        return None;
+    }
+    let micros = |s: i64, us: i64| Duration::from_micros((s * 1_000_000 + us) as u64);
+    Some((
+        micros(r[0], r[1]) + micros(r[2], r[3]),
+        r[4] as f64 / 1024.0,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn rusage(_who: i32) -> Option<(Duration, f64)> {
+    None
+}
+
+/// Print CPU (this process, ffmpeg) and the largest memory of either, for the work since `before`.
+fn report_cpu(before: [Option<(Duration, f64)>; 2], per: u32) {
+    let (me, kids) = (rusage(0), rusage(-1));
+    if let (Some(a), Some(b), Some(c), Some(d)) = (before[0], me, before[1], kids) {
+        let (own, ff) = ((b.0 - a.0) / per, (d.0 - c.0) / per);
+        println!(
+            "  CPU per round: bot-side {} + ffmpeg {} = {}",
+            ms(own),
+            ms(ff),
+            ms(own + ff)
+        );
+    }
+    if let (Some(me), Some(kids)) = (me, kids) {
+        println!(
+            "  peak RSS: harness (the bot's share) {:.1} MB, ffmpeg {:.1} MB",
+            me.1, kids.1
+        );
+    }
+}
+
 /// Peak resident memory of this process alone (Linux).
 fn rss_peak_mb() -> Option<f64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
@@ -181,6 +225,7 @@ async fn clip(file: &str, rounds: usize) -> Result<()> {
     let (mut decode_t, mut fp_t) = (Vec::new(), Vec::new());
     let mut landmarks = 0;
     let (cpu0, wall0) = (cgroup_cpu(), Instant::now());
+    let before = [rusage(0), rusage(-1)];
     for _ in 0..rounds {
         let t = Instant::now();
         let samples = fingerprint::decode(path).await?;
@@ -194,6 +239,7 @@ async fn clip(file: &str, rounds: usize) -> Result<()> {
     println!("{file}: {rounds} rounds, {landmarks} landmarks");
     println!("  ffmpeg decode (wall, median): {}", ms(median(decode_t)));
     println!("  fingerprint   (wall, median): {}", ms(median(fp_t)));
+    report_cpu(before, rounds as u32);
     if let (Some(a), Some(b)) = (cpu0, cgroup_cpu()) {
         println!(
             "  CPU time per round, whole container: {} (wall per round {})",
@@ -201,7 +247,6 @@ async fn clip(file: &str, rounds: usize) -> Result<()> {
             ms(wall / rounds as u32)
         );
     }
-    report_memory();
     Ok(())
 }
 
@@ -349,6 +394,18 @@ async fn search(db_path: &str, query: &str, rounds: usize, mode: &str) -> Result
     };
     let (cpu0, wall0) = (cgroup_cpu(), Instant::now());
     match mode {
+        // Only what the bot does (nothing else loaded), to read its memory and CPU honestly.
+        "scan" => {
+            let before = [rusage(0), rusage(-1)];
+            let mut times = Vec::new();
+            for _ in 0..rounds {
+                let t = Instant::now();
+                std::hint::black_box(similar::find_similar_ids(&pool, &fp, 3).await?);
+                times.push(t.elapsed());
+            }
+            timed("find_similar_ids (production path)", times);
+            report_cpu(before, rounds as u32);
+        }
         // What the bot does: read blobs in batches of 1000, compare each batch on a blocking thread.
         "db" => {
             let mut times = Vec::new();
@@ -444,7 +501,7 @@ async fn search(db_path: &str, query: &str, rounds: usize, mode: &str) -> Result
             timed("one query through the index", times);
             println!("  best: {best:?}");
         }
-        other => anyhow::bail!("unknown mode {other:?} (db, mem, index)"),
+        other => anyhow::bail!("unknown mode {other:?} (scan, db, mem, index)"),
     }
     if let (Some(a), Some(b)) = (cpu0, cgroup_cpu()) {
         println!(
@@ -503,6 +560,7 @@ async fn backfill(dir: &str, n: usize) -> Result<()> {
     tx.commit().await?;
 
     let gate = tokio::sync::Semaphore::new(1);
+    let before = [rusage(0), rusage(-1)];
     let (cpu0, wall0) = (cgroup_cpu(), Instant::now());
     let report = similar::backfill(&pool, &data, &gate).await?;
     let wall = wall0.elapsed();
@@ -519,6 +577,7 @@ async fn backfill(dir: &str, n: usize) -> Result<()> {
             ms((b - a) / n as u32)
         );
     }
+    report_cpu(before, n as u32);
     report_memory();
     let _ = std::fs::remove_dir_all(&data);
     Ok(())
