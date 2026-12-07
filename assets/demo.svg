@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="470" viewBox="0 0 960 470" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+<title>Add a sound, search it from any chat, tap to send it as a voice message</title>
+<rect width="960" height="470" rx="28" fill="#FFF6DE"/>
+<circle cx="44" cy="62" r="14" fill="#FF5A5F"/>
+<text x="44" y="67" font-size="15" fill="#fff" font-weight="700" text-anchor="middle" >1</text>
+<text x="68" y="67" font-size="17" fill="#1E0B33" font-weight="700" text-anchor="start" >Send it a clip</text>
+<rect x="30" y="88" width="280" height="360" rx="22" fill="#E9E2F3"/>
+<path d="M30 110 A22 22 0 0 1 52 88 H288 A22 22 0 0 1 310 110 V140 H30 Z" fill="#5B2A86"/>
+<text x="84" y="113" font-size="14" fill="#fff" font-weight="600" text-anchor="start" >your bot</text>
+<text x="84" y="130" font-size="11" fill="#D9C8EE" font-weight="400" text-anchor="start" >bot</text>
+<circle cx="60" cy="115" r="18" fill="#FFC93C"/>
+<circle cx="60" cy="115" r="15" fill="#5B2A86"/>
+<g transform="translate(34.73684210526316 89.73684210526315) scale(0.07894736842105263)"><g fill="none" stroke="#fff" stroke-width="30" stroke-linecap="round" stroke-linejoin="round"><path d="M205 270 L255 297 L205 324"/><path d="M435 270 L385 297 L435 324"/></g><path d="M215 365 H425 A105 105 0 0 1 215 365 Z" fill="#1E0B33"/></g>
+<rect x="100" y="168" width="196" height="74" rx="14" fill="#E6FBD6"/>
+<circle cx="124" cy="194" r="15" fill="#5B2A86"/>
+<path d="M120 188 L131 194 L120 200 Z" fill="#fff"/>
+<rect x="148" y="187.0" width="3" height="6" rx="1.5" fill="#4FAE4E"/>
+<rect x="153" y="183.0" width="3" height="14" rx="1.5" fill="#4FAE4E"/>
+<rect x="158" y="184.0" width="3" height="12" rx="1.5" fill="#4FAE4E"/>
+<rect x="163" y="187.0" width="3" height="6" rx="1.5" fill="#4FAE4E"/>
+<rect x="168" y="186.5" width="3" height="7" rx="1.5" fill="#4FAE4E"/>
+<rect x="173" y="186.5" width="3" height="7" rx="1.5" fill="#4FAE4E"/>
+<rect x="178" y="184.5" width="3" height="11" rx="1.5" fill="#4FAE4E"/>
+<rect x="183" y="183.0" width="3" height="14" rx="1.5" fill="#4FAE4E"/>
+<rect x="188" y="187.0" width="3" height="6" rx="1.5" fill="#4FAE4E"/>
+<rect x="193" y="187.5" width="3" height="5" rx="1.5" fill="#4FAE4E"/>
+<rect x="198" y="183.0" width="3" height="14" rx="1.5" fill="#4FAE4E"/>
+<rect x="203" y="186.0" width="3" height="8" rx="1.5" fill="#4FAE4E"/>
+<rect x="208" y="185.0" width="3" height="10" rx="1.5" fill="#4FAE4E"/>
+<rect x="213" y="188.5" width="3" height="3" rx="1.5" fill="#4FAE4E"/>
+<rect x="218" y="186.5" width="3" height="7" rx="1.5" fill="#4FAE4E"/>
+<rect x="223" y="184.5" width="3" height="11" rx="1.5" fill="#4FAE4E"/>
+<rect x="228" y="186.5" width="3" height="7" rx="1.5" fill="#4FAE4E"/>
+<rect x="233" y="181.5" width="3" height="17" rx="1.5" fill="#4FAE4E"/>
+<rect x="238" y="181.5" width="3" height="17" rx="1.5" fill="#4FAE4E"/>
+<rect x="243" y="188.0" width="3" height="4" rx="1.5" fill="#4FAE4E"/>
+<rect x="248" y="188.0" width="3" height="4" rx="1.5" fill="#4FAE4E"/>
+<rect x="253" y="186.0" width="3" height="8" rx="1.5" fill="#4FAE4E"/>
+<rect x="258" y="185.0" width="3" height="10" rx="1.5" fill="#4FAE4E"/>
+<rect x="263" y="186.5" width="3" height="7" rx="1.5" fill="#4FAE4E"/>
+<rect x="268" y="187.0" width="3" height="6" rx="1.5" fill="#4FAE4E"/>
+<text x="148" y="212" font-size="11" fill="#4FAE4E" font-weight="400" text-anchor="start" >0:03</text>
+<text x="114" y="234" font-size="13" fill="#1E0B33" font-weight="400" text-anchor="start" >bruh moment #bruh</text>
+<rect x="44" y="260" width="228" height="58" rx="14" fill="#FFFFFF"/>
+<circle cx="64" cy="280" r="9" fill="#4FAE4E"/><path d="M59 280 l4 4 l7 -8" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="80" y="285" font-size="14" fill="#1E0B33" font-weight="600" text-anchor="start" >Saved as sound #12</text>
+<text x="58" y="306" font-size="12" fill="#8A8299" font-weight="400" text-anchor="start" >bruh moment · #bruh</text>
+<rect x="44" y="338" width="252" height="88" rx="14" fill="#fff" opacity="0.55" stroke="#5B2A86" stroke-dasharray="4 4" stroke-opacity="0.5"/>
+<text x="58" y="362" font-size="13" fill="#5B2A86" font-weight="600" text-anchor="start" >Only want a bit of it?</text>
+<text x="58" y="384" font-size="13" fill="#1E0B33" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">0:05 0:12 bruh #bruh</text>
+<text x="58" y="406" font-size="12" fill="#8A8299" font-weight="400" text-anchor="start" >Works for YouTube links too</text>
+<circle cx="354" cy="62" r="14" fill="#FF5A5F"/>
+<text x="354" y="67" font-size="15" fill="#fff" font-weight="700" text-anchor="middle" >2</text>
+<text x="378" y="67" font-size="17" fill="#1E0B33" font-weight="700" text-anchor="start" >Search from any chat</text>
+<rect x="340" y="88" width="280" height="360" rx="22" fill="#E9E2F3"/>
+<path d="M340 110 A22 22 0 0 1 362 88 H598 A22 22 0 0 1 620 110 V140 H340 Z" fill="#5B2A86"/>
+<text x="394" y="113" font-size="14" fill="#fff" font-weight="600" text-anchor="start" >The Group</text>
+<text x="394" y="130" font-size="11" fill="#D9C8EE" font-weight="400" text-anchor="start" >5 members</text>
+<circle cx="370" cy="115" r="17" fill="#FFC93C"/>
+<circle cx="365" cy="112" r="5" fill="#5B2A86"/><circle cx="376" cy="112" r="5" fill="#5B2A86"/>
+<path d="M357 125 a8 7 0 0 1 16 0 Z M368 125 a8 7 0 0 1 16 0 Z" fill="#5B2A86"/>
+<rect x="352" y="192" width="256" height="186" rx="14" fill="#fff"/>
+<rect x="358" y="200" width="244" height="54" rx="10" fill="#F3ECFB"/>
+<circle cx="382" cy="227" r="16" fill="#5B2A86"/>
+<path d="M378 221 L389 227 L378 233 Z" fill="#fff"/>
+<text x="408" y="223" font-size="14" fill="#1E0B33" font-weight="600" text-anchor="start" >bruh moment</text>
+<text x="408" y="242" font-size="12" fill="#8A8299" font-weight="400" text-anchor="start" >#bruh</text>
+<text x="590" y="223" font-size="11" fill="#8A8299" font-weight="400" text-anchor="end" >0:03</text>
+<circle cx="382" cy="285" r="16" fill="#9C7CC0"/>
+<path d="M378 279 L389 285 L378 291 Z" fill="#fff"/>
+<text x="408" y="281" font-size="14" fill="#1E0B33" font-weight="600" text-anchor="start" >bruh but louder</text>
+<text x="408" y="300" font-size="12" fill="#8A8299" font-weight="400" text-anchor="start" >#bruh #loud</text>
+<text x="590" y="281" font-size="11" fill="#8A8299" font-weight="400" text-anchor="end" >0:02</text>
+<circle cx="382" cy="343" r="16" fill="#9C7CC0"/>
+<path d="M378 337 L389 343 L378 349 Z" fill="#fff"/>
+<text x="408" y="339" font-size="14" fill="#1E0B33" font-weight="600" text-anchor="start" >ultimate bruh</text>
+<text x="408" y="358" font-size="12" fill="#8A8299" font-weight="400" text-anchor="start" >#bruh #classic</text>
+<text x="590" y="339" font-size="11" fill="#8A8299" font-weight="400" text-anchor="end" >0:05</text>
+<rect x="352" y="392" width="256" height="42" rx="21" fill="#fff"/>
+<text x="370" y="418" font-size="15" fill="#5B2A86" font-weight="700" text-anchor="start" >@yourbot</text>
+<text x="444" y="418" font-size="15" fill="#1E0B33" font-weight="400" text-anchor="start" >bruh</text>
+<rect x="480" y="403" width="2" height="20" fill="#FF5A5F"/>
+<circle cx="664" cy="62" r="14" fill="#FF5A5F"/>
+<text x="664" y="67" font-size="15" fill="#fff" font-weight="700" text-anchor="middle" >3</text>
+<text x="688" y="67" font-size="17" fill="#1E0B33" font-weight="700" text-anchor="start" >Tap. Sent.</text>
+<rect x="650" y="88" width="280" height="360" rx="22" fill="#E9E2F3"/>
+<path d="M650 110 A22 22 0 0 1 672 88 H908 A22 22 0 0 1 930 110 V140 H650 Z" fill="#5B2A86"/>
+<text x="704" y="113" font-size="14" fill="#fff" font-weight="600" text-anchor="start" >The Group</text>
+<text x="704" y="130" font-size="11" fill="#D9C8EE" font-weight="400" text-anchor="start" >5 members</text>
+<circle cx="680" cy="115" r="17" fill="#FFC93C"/>
+<circle cx="675" cy="112" r="5" fill="#5B2A86"/><circle cx="686" cy="112" r="5" fill="#5B2A86"/>
+<path d="M667 125 a8 7 0 0 1 16 0 Z M678 125 a8 7 0 0 1 16 0 Z" fill="#5B2A86"/>
+<rect x="664" y="160" width="190" height="56" rx="14" fill="#FFFFFF"/>
+<text x="678" y="182" font-size="13" fill="#FF5A5F" font-weight="700" text-anchor="start" >Alex</text>
+<text x="678" y="203" font-size="14" fill="#1E0B33" font-weight="400" text-anchor="start" >I just deleted prod</text>
+<rect x="720" y="232" width="196" height="52" rx="14" fill="#E6FBD6"/>
+<circle cx="744" cy="258" r="15" fill="#5B2A86"/>
+<path d="M740 252 L751 258 L740 264 Z" fill="#fff"/>
+<rect x="768" y="250.0" width="3" height="8" rx="1.5" fill="#4FAE4E"/>
+<rect x="773" y="248.5" width="3" height="11" rx="1.5" fill="#4FAE4E"/>
+<rect x="778" y="250.0" width="3" height="8" rx="1.5" fill="#4FAE4E"/>
+<rect x="783" y="249.5" width="3" height="9" rx="1.5" fill="#4FAE4E"/>
+<rect x="788" y="250.0" width="3" height="8" rx="1.5" fill="#4FAE4E"/>
+<rect x="793" y="252.0" width="3" height="4" rx="1.5" fill="#4FAE4E"/>
+<rect x="798" y="252.0" width="3" height="4" rx="1.5" fill="#4FAE4E"/>
+<rect x="803" y="247.0" width="3" height="14" rx="1.5" fill="#4FAE4E"/>
+<rect x="808" y="250.0" width="3" height="8" rx="1.5" fill="#4FAE4E"/>
+<rect x="813" y="250.0" width="3" height="8" rx="1.5" fill="#4FAE4E"/>
+<rect x="818" y="246.0" width="3" height="16" rx="1.5" fill="#4FAE4E"/>
+<rect x="823" y="249.5" width="3" height="9" rx="1.5" fill="#4FAE4E"/>
+<rect x="828" y="248.5" width="3" height="11" rx="1.5" fill="#4FAE4E"/>
+<rect x="833" y="250.5" width="3" height="7" rx="1.5" fill="#4FAE4E"/>
+<rect x="838" y="249.5" width="3" height="9" rx="1.5" fill="#4FAE4E"/>
+<rect x="843" y="251.5" width="3" height="5" rx="1.5" fill="#4FAE4E"/>
+<rect x="848" y="248.0" width="3" height="12" rx="1.5" fill="#4FAE4E"/>
+<rect x="853" y="246.0" width="3" height="16" rx="1.5" fill="#4FAE4E"/>
+<rect x="858" y="248.0" width="3" height="12" rx="1.5" fill="#4FAE4E"/>
+<rect x="863" y="247.5" width="3" height="13" rx="1.5" fill="#4FAE4E"/>
+<rect x="868" y="248.5" width="3" height="11" rx="1.5" fill="#4FAE4E"/>
+<rect x="873" y="252.0" width="3" height="4" rx="1.5" fill="#4FAE4E"/>
+<rect x="878" y="249.5" width="3" height="9" rx="1.5" fill="#4FAE4E"/>
+<rect x="883" y="249.5" width="3" height="9" rx="1.5" fill="#4FAE4E"/>
+<rect x="888" y="250.5" width="3" height="7" rx="1.5" fill="#4FAE4E"/>
+<text x="768" y="276" font-size="11" fill="#4FAE4E" font-weight="400" text-anchor="start" >0:03</text>
+<rect x="664" y="302" width="150" height="56" rx="14" fill="#FFFFFF"/>
+<text x="678" y="324" font-size="13" fill="#2E8BC0" font-weight="700" text-anchor="start" >Sam</text>
+<text x="678" y="345" font-size="14" fill="#1E0B33" font-weight="400" text-anchor="start" >lmao</text>
+<rect x="664" y="368" width="200" height="56" rx="14" fill="#FFFFFF"/>
+<text x="678" y="390" font-size="13" fill="#FF5A5F" font-weight="700" text-anchor="start" >Alex</text>
+<text x="678" y="411" font-size="14" fill="#1E0B33" font-weight="400" text-anchor="start" >ok that's fair</text>
+<path d="M319 256.0 l12 12 l-12 12" fill="none" stroke="#FF5A5F" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M629 256.0 l12 12 l-12 12" fill="none" stroke="#FF5A5F" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
