@@ -486,7 +486,7 @@ mod tests {
         let h = help_text("memebot", 20);
         assert!(h.contains("@memebot"));
         assert!(h.contains("at most 20 s"));
-        assert!(h.contains("youtu.be/ID 1:23"));
+        assert!(h.contains("youtu.be/dQw4w9WgXcQ 0:43"));
         let h = help_text("memebot", 8);
         assert!(h.contains("at most 8 s"));
         assert!(!h.contains("20 s"));

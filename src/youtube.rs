@@ -3,7 +3,7 @@
 //! The time parsing here (`parse_time`, `parse_upload_text`) is also what
 //! trims uploaded voice notes, audio files and videos (see `bot.rs`).
 //!
-//! The message looks like `https://youtu.be/ID 1:23 1:30 bruh moment #bruh`:
+//! The message looks like `https://youtu.be/dQw4w9WgXcQ 0:43 0:50 bruh moment #bruh`:
 //! a link, a start time, an optional end time, then an optional title and tags.
 //! The start can also come from the link itself (`?t=83`).
 //!
@@ -119,9 +119,9 @@ pub fn howto(max_clip_seconds: u32) -> String {
 - Send or forward a voice note, audio file or video, with a title and #tags as the caption: bruh moment #bruh. If you forwarded it, reply to it with the title instead.
 - Keep only part of it by starting with times: 0:05 0:12 bruh moment #bruh (just a start, 0:05, keeps {max_clip_seconds} s).
 - From YouTube, send the link and times:
-  youtu.be/ID 1:23 → {max_clip_seconds} s from 1:23
-  youtu.be/ID 1:23 1:30 bruh moment #bruh → just 1:23–1:30
-  youtu.be/ID?t=83 → uses the link's own timestamp
+  youtu.be/dQw4w9WgXcQ 0:43 → {max_clip_seconds} s from 0:43
+  youtu.be/dQw4w9WgXcQ 0:43 0:50 bruh moment #bruh → just 0:43–0:50
+  youtu.be/dQw4w9WgXcQ?t=43 → uses the link's own timestamp
 Times can be 83, 1:23 or 1:02:03. Sounds are at most {max_clip_seconds} s. A time after a link overrides the link's own ?t="
     )
 }
@@ -1354,10 +1354,10 @@ mod tests {
     #[test]
     fn howto_mentions_the_configured_limit() {
         let h = howto(20);
-        assert!(h.contains("20 s from 1:23"), "{h}");
+        assert!(h.contains("20 s from 0:43"), "{h}");
         assert!(h.contains("at most 20 s"));
         let h = howto(7);
-        assert!(h.contains("7 s from 1:23"));
+        assert!(h.contains("7 s from 0:43"));
         assert!(h.contains("at most 7 s"));
         assert!(h.contains("keeps 7 s"));
         assert!(!h.contains("20 s"));
@@ -1366,8 +1366,8 @@ mod tests {
     #[test]
     fn howto_covers_uploads_forwards_and_youtube() {
         let h = howto(20);
-        assert!(h.contains("youtu.be/ID 1:23 1:30"));
-        assert!(h.contains("?t=83"));
+        assert!(h.contains("youtu.be/dQw4w9WgXcQ 0:43 0:50"));
+        assert!(h.contains("?t=43"));
         assert!(h.contains("83, 1:23 or 1:02:03"));
         assert!(h.contains("overrides"));
         assert!(h.contains("forward"));
@@ -1390,6 +1390,30 @@ mod tests {
         // the how-to gets its own emoji instead of a second speaker.
         assert!(howto(20).starts_with("💡 How to add a sound:"));
         assert!(!howto(20).contains('🔊'));
+    }
+
+    #[test]
+    fn the_howto_youtube_examples_do_what_they_say() {
+        // Each example line is "<what to send> → <what you get>": parse the
+        // left side and check it against the times the right side promises.
+        let h = howto(20);
+        let examples: Vec<(&str, &str)> = h
+            .lines()
+            .filter_map(|l| l.trim().split_once(" → "))
+            .collect();
+        assert_eq!(examples.len(), 3, "{h}");
+        for (send, promise) in examples {
+            let clip = parse_message(send, 20)
+                .unwrap_or_else(|| panic!("no link in {send:?}"))
+                .unwrap_or_else(|e| panic!("{send:?} should parse, got {e:?}"))
+                .clip;
+            let expected = match promise {
+                "20 s from 0:43" | "uses the link's own timestamp" => (43_000, 63_000),
+                "just 0:43–0:50 bruh moment #bruh" | "just 0:43–0:50" => (43_000, 50_000),
+                other => panic!("unexpected promise {other:?}"),
+            };
+            assert_eq!((clip.start_ms, clip.end_ms), expected, "{send:?}");
+        }
     }
 
     #[test]
