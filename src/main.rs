@@ -8,7 +8,7 @@ mod status;
 mod storage;
 mod text;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use teloxide::{prelude::*, utils::command::BotCommands};
@@ -36,7 +36,14 @@ async fn main() -> anyhow::Result<()> {
     let token =
         std::env::var("TELOXIDE_TOKEN").context("TELOXIDE_TOKEN is not set (see .env.example)")?;
 
-    tokio::fs::create_dir_all(&cfg.data_dir).await?;
+    tokio::fs::create_dir_all(&cfg.data_dir)
+        .await
+        .with_context(|| {
+            format!(
+                "can't create {} (is the volume writable by this user?)",
+                cfg.data_dir.display()
+            )
+        })?;
     // Leftovers from a crash mid-job are useless: start with an empty scratch dir.
     let _ = tokio::fs::remove_dir_all(cfg.work_dir()).await;
     let pool = db::connect(&cfg.database_path()).await?;
@@ -49,7 +56,12 @@ async fn main() -> anyhow::Result<()> {
         save_lock: Arc::default(),
     };
 
-    let bot = Bot::new(token);
+    // teloxide's default client gives every request 17 s in total, including
+    // file downloads; a 20 MB file on a slow uplink needs longer.
+    let client = teloxide::net::default_reqwest_settings()
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let bot = Bot::with_client(token, client);
     bot.set_my_commands(Command::bot_commands()).await?;
     log::info!("Starting @{}", bot.get_me().await?.username());
 

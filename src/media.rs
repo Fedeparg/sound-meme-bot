@@ -16,6 +16,12 @@ use std::{path::Path, process::Stdio, time::Duration};
 use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 
+/// Uploads are untrusted. Some formats (playlists like HLS, concat lists) can
+/// point ffmpeg at other files or URLs. ffmpeg's defaults already refuse the
+/// cases tested below; this whitelist is an extra layer in case a future
+/// ffmpeg or an odd demuxer is more permissive.
+const LOCAL_FILES_ONLY: [&str; 2] = ["-protocol_whitelist", "file"];
+
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +33,7 @@ pub struct Probe {
 pub async fn probe(input: &Path) -> Result<Probe> {
     let out = run(Command::new("ffprobe")
         .args(["-v", "error", "-select_streams", "a:0"])
+        .args(LOCAL_FILES_ONLY)
         .args(["-show_entries", "stream=codec_name:format=duration"])
         .args(["-of", "default=noprint_wrappers=1"])
         .arg(input))
@@ -77,6 +84,7 @@ pub async fn extract_original(input: &Path, output: &Path, codec: &str) -> Resul
     };
     run(Command::new("ffmpeg")
         .args(["-nostdin", "-y", "-v", "error", "-threads", "1"])
+        .args(LOCAL_FILES_ONLY)
         .arg("-i")
         .arg(input)
         .args(["-map", "0:a:0", "-vn", "-sn", "-dn", "-c:a", audio_codec])
@@ -89,6 +97,7 @@ pub async fn extract_original(input: &Path, output: &Path, codec: &str) -> Resul
 pub async fn to_voice(input: &Path, output: &Path) -> Result<()> {
     run(Command::new("ffmpeg")
         .args(["-nostdin", "-y", "-v", "error", "-threads", "1"])
+        .args(LOCAL_FILES_ONLY)
         .arg("-i")
         .arg(input)
         .args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar", "48000"])
@@ -713,5 +722,35 @@ mod tests {
             .to_string();
         assert!(e.contains("ffprobe failed"), "{e}");
         assert!(e.to_lowercase().contains("no such file"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn playlist_pointing_at_another_local_file_is_refused() {
+        // An attacker uploads a "file" that is really a concat list naming another
+        // file on the server (say, someone else's original). It must not be read.
+        // (Guards the behaviour, whichever layer provides it: see LOCAL_FILES_ONLY.)
+        let dir = tempfile::tempdir().unwrap();
+        let secret = make_input(dir.path(), "secret.wav", &[]).await;
+        let list = dir.path().join("upload");
+        std::fs::write(
+            &list,
+            format!("ffconcat version 1.0\nfile '{}'\n", secret.display()),
+        )
+        .unwrap();
+        assert!(probe(&list).await.is_err());
+        assert!(to_voice(&list, &dir.path().join("out.ogg")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn playlist_pointing_at_a_url_is_refused_without_network_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let m3u8 = dir.path().join("upload");
+        std::fs::write(&m3u8, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nhttp://127.0.0.1:9/a.wav\n#EXT-X-ENDLIST\n").unwrap();
+        let started = std::time::Instant::now();
+        assert!(probe(&m3u8).await.is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "should fail fast, not try the network"
+        );
     }
 }
