@@ -14,7 +14,7 @@ use crate::{
     AppState, TgBot,
     commands::Command,
     db,
-    jobs::{self, Job, MAX_JOBS_PER_USER, Source},
+    jobs::{self, Job, Source},
     status::reply_params,
     storage,
     text::{self, parse_labels},
@@ -208,10 +208,11 @@ async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
             .await?;
         return Ok(());
     }
-    let Some(slot) = state.queue.try_reserve(job.user) else {
+    let limit = jobs::job_limit(&state.cfg, job.user);
+    let Some(slot) = state.queue.try_reserve(job.user, limit) else {
         bot.send_message(
             job.chat,
-            format!("⏳ You already have {MAX_JOBS_PER_USER} files processing. Send this one again when they're done."),
+            format!("⏳ You already have {limit} files processing. Send this one again when they're done."),
         )
         .reply_parameters(reply_params(job.message))
         .await?;
