@@ -79,7 +79,7 @@ pub const MIN_SIMILARITY: f32 = 0.10;
 pub const STRONG_ALIGNED: u32 = 24;
 /// Deltas within this many frames (±16 ms each) count as the same offset: the
 /// two copies may be cut a few samples apart.
-const OFFSET_TOLERANCE: i64 = 1;
+pub const OFFSET_TOLERANCE: i64 = 1;
 /// A hash that appears this many times in both clips (a held note, a loop)
 /// says little about alignment; such groups are skipped instead of paired up.
 const MAX_GROUP_PAIRS: usize = 16;

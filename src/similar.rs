@@ -4,21 +4,19 @@
 //! Nothing here talks to Telegram (that is `offer.rs`), so all of it can be
 //! tested with an in-memory database and reused by the profiling harness.
 //!
-//! **How the search works.** Every saved sound has one row in `fingerprints`
-//! (its sorted landmarks as a blob). Checking a new clip reads the rows in
-//! batches of [`BATCH`] and runs [`fingerprint::compare`] against each: a
-//! plain scan over every sound ("brute force"). That sounds naive but is
-//! right at this size: comparing two clips is a merge of two short sorted
-//! arrays (microseconds), a library of 10,000 sounds is about 25 MB of blobs,
-//! and a save already costs seconds of ffmpeg and upload. An inverted index
-//! (hash → sounds) would be faster to query but needs about 10x the storage
-//! and extra code to keep in step on every insert and delete. The measured
-//! numbers are in the PR and `docs/DEVELOPMENT.md`.
+//! **How the search works.** Every saved sound has its landmarks twice: as
+//! one blob in `fingerprints` (the source of truth) and as one row per
+//! landmark in `landmark_index`, ordered by hash. Checking a new clip looks up
+//! only the clip's own hashes in the index, counts per saved sound how many
+//! of them agree on one time offset, and compares the few sounds with enough
+//! agreement for real ([`fingerprint::compare`] on their blobs). The old way,
+//! comparing against every blob ([`find_similar_ids_scan`]), is kept as the
+//! reference the tests and the profiling harness measure the index against.
 
-use std::{path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use anyhow::{Context, Result};
-use sqlx::{FromRow, SqliteExecutor, SqlitePool};
+use sqlx::{Acquire, FromRow, Sqlite, SqlitePool};
 
 use crate::{
     db::{self, Sound},
@@ -37,22 +35,53 @@ pub const PENDING_TTL_SECS: i64 = 24 * 60 * 60;
 
 // ---------- fingerprints in the database ----------
 
-/// Save (or replace) a sound's fingerprint. Takes any executor, so it can run
-/// inside the same transaction as the sound's own insert.
-pub async fn store_fingerprint<'e>(
-    db: impl SqliteExecutor<'e>,
+/// Save (or replace) a sound's fingerprint: the blob and its index rows, in
+/// one transaction. Takes a pool or a connection; inside a transaction already
+/// (a sound's own insert) it joins it, so both commit or neither does.
+pub async fn store_fingerprint<'a, A: Acquire<'a, Database = Sqlite>>(
+    db: A,
     sound_id: i64,
     fp: &[Landmark],
 ) -> Result<()> {
+    let mut tx = db.begin().await?;
     sqlx::query(
         "INSERT OR REPLACE INTO fingerprints (sound_id, version, landmarks) VALUES (?, ?, ?)",
     )
     .bind(sound_id)
     .bind(fingerprint::VERSION as i64)
     .bind(fingerprint::to_blob(fp))
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    sqlx::query("DELETE FROM landmark_index WHERE sound_id = ?")
+        .bind(sound_id)
+        .execute(&mut *tx)
+        .await?;
+    // One statement for all rows: the landmarks go in as a JSON array of
+    // integers (a landmark is below 2^54, so JSON keeps it exact) and SQLite
+    // splits each into its hash (high 32 bits) and frame (low 32 bits).
+    sqlx::query(
+        "INSERT INTO landmark_index (hash, sound_id, frame)
+         SELECT value >> 32, ?, value & 4294967295 FROM json_each(?)",
+    )
+    .bind(sound_id)
+    .bind(json_ints(fp.iter().map(|&l| l as i64)))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
     Ok(())
+}
+
+/// `[1,2,3]`: numbers as the JSON text SQLite's `json_each` reads.
+fn json_ints(values: impl Iterator<Item = i64>) -> String {
+    let mut out = String::from("[");
+    for (i, v) in values.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&v.to_string());
+    }
+    out.push(']');
+    out
 }
 
 /// A saved sound that resembles the new clip.
@@ -86,10 +115,11 @@ pub fn best(mut hits: Vec<(i64, Match)>, n: usize) -> Vec<(i64, Match)> {
     hits
 }
 
-/// Ids and scores of the saved sounds that resemble `fp`, strongest first.
-/// Scans every stored fingerprint in batches; the comparing runs on a
-/// blocking thread so other users are not held up.
-pub async fn find_similar_ids(
+/// The reference search: compare `fp` with every stored fingerprint, in
+/// batches, on blocking threads. Slower than [`find_similar_ids`] (linear in
+/// the library) but trivially correct; the tests check the index against it.
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn find_similar_ids_scan(
     pool: &SqlitePool,
     fp: &[Landmark],
     n: usize,
@@ -121,6 +151,97 @@ pub async fn find_similar_ids(
             break;
         }
     }
+    Ok(best(hits, n))
+}
+
+/// Most candidates the index hands to the exact comparison. A new clip that
+/// resembles hundreds of saved sounds (the same meme saved again and again)
+/// still shows only the best few, so only the strongest candidates are checked.
+const MAX_VERIFY: usize = 200;
+
+/// Votes per saved sound: for every index row whose hash is in `fp`, the pair
+/// (saved landmark, new landmark) votes for the time offset between them. A
+/// sound's score is its biggest group of votes within the same ±1 frame slack
+/// `compare` allows. It is an upper bound of `compare`'s `aligned` (which also
+/// ignores hashes shared by too many pairs), so a sound that `compare` would
+/// accept is never missed. Strongest first, only sounds with at least
+/// `MIN_ALIGNED` votes. Pure: `rows` are `(hash, sound_id, frame)`.
+pub fn candidates(fp: &[Landmark], rows: &[(i64, i64, i64)]) -> Vec<(i64, u32)> {
+    let mut votes: Vec<(i64, i64)> = Vec::new();
+    for &(hash, sound, frame) in rows {
+        let first = fp.partition_point(|&l| l < (hash as u64) << 32);
+        for &l in fp[first..]
+            .iter()
+            .take_while(|&&l| (l >> 32) as i64 == hash)
+        {
+            votes.push((sound, frame - (l as u32) as i64));
+        }
+    }
+    votes.sort_unstable();
+    let mut out: HashMap<i64, u32> = HashMap::new();
+    let mut lo = 0;
+    for hi in 0..votes.len() {
+        // Same sound, offsets within the tolerance window of the newest vote.
+        while votes[lo].0 != votes[hi].0
+            || votes[hi].1 - votes[lo].1 > 2 * fingerprint::OFFSET_TOLERANCE
+        {
+            lo += 1;
+        }
+        let best = out.entry(votes[hi].0).or_insert(0);
+        *best = (*best).max((hi - lo + 1) as u32);
+    }
+    let mut out: Vec<(i64, u32)> = out
+        .into_iter()
+        .filter(|&(_, n)| n >= fingerprint::MIN_ALIGNED)
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(b.0.cmp(&a.0)));
+    out.truncate(MAX_VERIFY);
+    out
+}
+
+/// Ids and scores of the saved sounds that resemble `fp`, strongest first,
+/// at most `n`. Looks up the clip's hashes in `landmark_index`, votes
+/// ([`candidates`]), then runs the exact comparison on the few candidates.
+/// Same answer as [`find_similar_ids_scan`] unless more than `MAX_VERIFY`
+/// sounds qualify, in which case the strongest `MAX_VERIFY` are checked.
+pub async fn find_similar_ids(
+    pool: &SqlitePool,
+    fp: &[Landmark],
+    n: usize,
+) -> Result<Vec<(i64, Match)>> {
+    if fp.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut hashes: Vec<i64> = fp.iter().map(|&l| (l >> 32) as i64).collect();
+    hashes.dedup(); // `fp` is sorted by hash, so equal hashes are adjacent
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT hash, sound_id, frame FROM landmark_index
+         WHERE hash IN (SELECT value FROM json_each(?))",
+    )
+    .bind(json_ints(hashes.into_iter()))
+    .fetch_all(pool)
+    .await?;
+    let fp: Arc<[Landmark]> = fp.into();
+    let voting = fp.clone();
+    let ids: Vec<i64> = tokio::task::spawn_blocking(move || candidates(&voting, &rows))
+        .await
+        .context("fingerprint vote failed")?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let blobs: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT sound_id, landmarks FROM fingerprints
+         WHERE sound_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(json_ints(ids.into_iter()))
+    .fetch_all(pool)
+    .await?;
+    let hits = tokio::task::spawn_blocking(move || scan_batch(&fp, &blobs))
+        .await
+        .context("fingerprint comparison failed")?;
     Ok(best(hits, n))
 }
 
@@ -573,6 +694,11 @@ mod tests {
             };
             store_fingerprint(&pool, id, &fp).await.unwrap();
         }
+        let found = find_similar_ids_scan(&pool, &fake(7, 60), MAX_SHOWN)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, n as i64);
         let found = find_similar(&pool, &fake(7, 60)).await.unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].sound.id, n as i64);
@@ -601,6 +727,226 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(left, 0, "ON DELETE CASCADE removed it");
+    }
+
+    // ---- the inverted index ----
+
+    /// The same landmarks `by` frames later.
+    fn shifted(fp: &[Landmark], by: u32) -> Vec<Landmark> {
+        fp.iter().map(|&l| l + by as u64).collect()
+    }
+
+    /// A deterministic pseudo-random fingerprint with hashes drawn from a small
+    /// range, so different sounds really do share hashes (like real speech).
+    fn crowded(seed: u64, n: usize, range: u32) -> Vec<Landmark> {
+        let mut x = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
+        let mut fp: Vec<Landmark> = (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                lm((x % range as u64) as u32, ((x >> 32) % 400) as u32)
+            })
+            .collect();
+        fp.sort_unstable();
+        fp.dedup();
+        fp
+    }
+
+    #[tokio::test]
+    async fn the_index_finds_what_the_full_scan_finds() {
+        let pool = db::connect_memory().await.unwrap();
+        let mut library = Vec::new();
+        for i in 0..60u64 {
+            let id = add_sound(&pool, "s", &format!("u{i}"), 1).await;
+            // Crowded hash space: unrelated sounds share many hashes by chance.
+            let fp = crowded(i + 1, 150 + (i as usize % 5) * 40, 3000);
+            store_fingerprint(&pool, id, &fp).await.unwrap();
+            library.push(fp);
+        }
+        let queries: Vec<Vec<Landmark>> = vec![
+            library[3].clone(),                                // an exact copy
+            shifted(&library[10], 25),                         // 0.4 s of silence in front
+            library[20][..library[20].len() / 2].to_vec(),     // half of one
+            library[30].iter().step_by(2).copied().collect(),  // every other landmark
+            crowded(999, 200, 3000),                           // unrelated
+            crowded(1000, 12, 3000),                           // tiny
+            [&library[40][..60], &library[41][..60]].concat(), // two halves of two sounds
+        ];
+        let mut found_any = 0;
+        for (i, mut q) in queries.into_iter().enumerate() {
+            q.sort_unstable();
+            let by_index = find_similar_ids(&pool, &q, 100).await.unwrap();
+            let by_scan = find_similar_ids_scan(&pool, &q, 100).await.unwrap();
+            assert_eq!(by_index, by_scan, "query {i}");
+            found_any += by_index.len();
+        }
+        assert!(
+            found_any >= 4,
+            "the test must actually find things: {found_any}"
+        );
+    }
+
+    #[test]
+    fn votes_need_one_offset_and_enough_of_them() {
+        let q: Vec<Landmark> = (0..20).map(|i| lm(1000 + i, i * 3)).collect();
+        // Sound 7 has all 20 hashes, each 10 frames later in the sound.
+        let rows = |sound: i64, delta: i64, count: usize| -> Vec<(i64, i64, i64)> {
+            q[..count]
+                .iter()
+                .map(|&l| ((l >> 32) as i64, sound, (l as u32) as i64 + delta))
+                .collect()
+        };
+        assert_eq!(candidates(&q, &rows(7, 10, 20)), vec![(7, 20)]);
+        // Just under and at the minimum.
+        assert!(candidates(&q, &rows(7, 10, 7)).is_empty());
+        assert_eq!(candidates(&q, &rows(7, 10, 8)), vec![(7, 8)]);
+        // Same hashes at scattered offsets agree on nothing.
+        let scattered: Vec<_> = q
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| ((l >> 32) as i64, 7, (l as u32) as i64 + 10 * i as i64))
+            .collect();
+        assert!(candidates(&q, &scattered).is_empty());
+        // Offsets one frame apart still count together; three apart do not.
+        let mut jitter = rows(7, 10, 20);
+        for (i, r) in jitter.iter_mut().enumerate() {
+            r.2 += (i % 3) as i64 - 1; // -1, 0, +1
+        }
+        assert_eq!(candidates(&q, &jitter), vec![(7, 20)]);
+        let mut apart = rows(7, 10, 20);
+        for (i, r) in apart.iter_mut().enumerate() {
+            r.2 += if i % 2 == 0 { 0 } else { 3 };
+        }
+        assert_eq!(candidates(&q, &apart), vec![(7, 10)]);
+    }
+
+    #[test]
+    fn candidates_are_ranked_and_capped_and_empty_input_is_fine() {
+        let q: Vec<Landmark> = (0..30).map(|i| lm(5 + i, i)).collect();
+        assert!(candidates(&q, &[]).is_empty());
+        assert!(
+            candidates(&[], &[(5, 1, 0)]).is_empty(),
+            "no query landmarks"
+        );
+        let mut rows = Vec::new();
+        for sound in 1..=(MAX_VERIFY as i64 + 20) {
+            // Sounds with ids above 20 get 10 votes, the first 20 get 30.
+            let n = if sound <= 20 { 30 } else { 10 };
+            rows.extend(
+                q[..n]
+                    .iter()
+                    .map(|&l| ((l >> 32) as i64, sound, (l as u32) as i64)),
+            );
+        }
+        let found = candidates(&q, &rows);
+        assert_eq!(found.len(), MAX_VERIFY, "capped");
+        assert!(
+            found[..20].iter().all(|&(id, v)| id <= 20 && v == 30),
+            "strongest first"
+        );
+        assert!(found.windows(2).all(|w| w[0].1 >= w[1].1));
+    }
+
+    #[test]
+    fn a_hash_repeated_in_the_query_votes_for_each_of_its_frames() {
+        // The same hash at frames 0 and 50 in the new clip; the saved sound has it at 10 and 60.
+        let q: Vec<Landmark> = (0..8)
+            .flat_map(|i| [lm(100 + i, 0), lm(100 + i, 50)])
+            .collect();
+        let rows: Vec<_> = (0..8)
+            .flat_map(|i| [(100 + i, 1, 10), (100 + i, 1, 60)])
+            .collect();
+        // Offsets +10 (0->10, 50->60) get 16 votes; the crossed pairs (+60, -40) get 8 each.
+        assert_eq!(candidates(&q, &rows), vec![(1, 16)]);
+    }
+
+    #[tokio::test]
+    async fn the_index_rows_are_exactly_the_landmarks() {
+        let pool = db::connect_memory().await.unwrap();
+        let id = add_sound(&pool, "x", "a", 1).await;
+        let fp = vec![lm(5, 0), lm(5, 9), lm(4_194_303, 7_000), lm(900, 3)];
+        let mut sorted = fp.clone();
+        sorted.sort_unstable();
+        store_fingerprint(&pool, id, &sorted).await.unwrap();
+        let rows: Vec<(i64, i64, i64)> =
+            sqlx::query_as("SELECT hash, sound_id, frame FROM landmark_index ORDER BY hash, frame")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![(5, id, 0), (5, id, 9), (900, id, 3), (4_194_303, id, 7_000)]
+        );
+    }
+
+    #[tokio::test]
+    async fn replacing_or_deleting_a_sound_leaves_no_stale_index_rows() {
+        let pool = db::connect_memory().await.unwrap();
+        let (a, b) = (
+            add_sound(&pool, "a", "a", 1).await,
+            add_sound(&pool, "b", "b", 1).await,
+        );
+        store_fingerprint(&pool, a, &fake(1, 40)).await.unwrap();
+        store_fingerprint(&pool, b, &fake(2, 40)).await.unwrap();
+        store_fingerprint(&pool, a, &fake(3, 25)).await.unwrap(); // replaces
+        let count = |id: i64| {
+            let pool = pool.clone();
+            async move {
+                let (n,): (i64,) =
+                    sqlx::query_as("SELECT COUNT(*) FROM landmark_index WHERE sound_id = ?")
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                n
+            }
+        };
+        assert_eq!((count(a).await, count(b).await), (25, 40));
+        db::delete(&pool, a).await.unwrap();
+        assert_eq!((count(a).await, count(b).await), (0, 40));
+        // An empty fingerprint is stored with no rows at all.
+        store_fingerprint(&pool, b, &[]).await.unwrap();
+        assert_eq!(count(b).await, 0);
+    }
+
+    #[tokio::test]
+    async fn a_rolled_back_save_leaves_neither_blob_nor_index_rows() {
+        let pool = db::connect_memory().await.unwrap();
+        let id = add_sound(&pool, "x", "a", 1).await;
+        let mut tx = pool.begin().await.unwrap();
+        store_fingerprint(&mut *tx, id, &fake(1, 30)).await.unwrap();
+        tx.rollback().await.unwrap();
+        let (blobs, rows): (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM fingerprints), (SELECT COUNT(*) FROM landmark_index)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!((blobs, rows), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn the_lookup_uses_the_index_not_a_table_scan() {
+        let pool = db::connect_memory().await.unwrap();
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+            "EXPLAIN QUERY PLAN SELECT hash, sound_id, frame FROM landmark_index
+             WHERE hash IN (SELECT value FROM json_each(?))",
+        )
+        .bind("[1,2,3]")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let text: Vec<&str> = plan.iter().map(|p| p.3.as_str()).collect();
+        assert!(
+            text.iter()
+                .any(|d| d.contains("SEARCH landmark_index") && d.contains("hash=?")),
+            "{text:?}"
+        );
+        assert!(
+            !text.iter().any(|d| d.contains("SCAN landmark_index")),
+            "{text:?}"
+        );
     }
 
     #[tokio::test]

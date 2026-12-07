@@ -7,7 +7,8 @@
 //!   fingerprint_perf job <file> [rounds]              a whole job's ffmpeg work, fingerprint included: separate decode vs the samples output
 //!   fingerprint_perf stages <file> [rounds]           time per stage: decode, FFT, dilate, peaks, hashing
 //!   fingerprint_perf seed <db> <n> <clip-dir>         fake library of n sounds (see `seed`)
-//!   fingerprint_perf search <db> <query> [rounds]     compare time: db scan, in memory, inverted index
+//!   fingerprint_perf search <db> <query> [rounds] [index|scan|mem]   check one clip against the library
+//!   fingerprint_perf writes <db> <clip-dir>           cost of saving/deleting a sound and the table sizes
 //!   fingerprint_perf backfill <clip-dir> <n>          fingerprint n stored sounds from disk
 //!
 //! Run it in Docker with the production limits: see docs/DEVELOPMENT.md
@@ -26,7 +27,7 @@ mod similar;
 mod text;
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -433,174 +434,71 @@ async fn seed(db_path: &str, n: usize, dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// A minimal inverted index: hash -> every (sound, frame) that has it.
-/// Built here only to measure the alternative to scanning; the bot has none.
-struct Index {
-    by_hash: HashMap<u32, Vec<(u32, u32)>>,
-}
-
-impl Index {
-    fn build(sounds: &[(i64, Vec<Landmark>)]) -> Self {
-        let mut by_hash: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
-        for (id, fp) in sounds {
-            for &l in fp {
-                by_hash
-                    .entry((l >> 32) as u32)
-                    .or_default()
-                    .push((*id as u32, l as u32));
-            }
-        }
-        Index { by_hash }
-    }
-
-    /// Votes per (sound, time offset); the best is the winner.
-    fn query(&self, fp: &[Landmark]) -> Option<(u32, u32)> {
-        let mut votes: HashMap<(u32, i64), u32> = HashMap::new();
-        for &l in fp {
-            if let Some(hits) = self.by_hash.get(&((l >> 32) as u32)) {
-                for &(id, t) in hits {
-                    *votes.entry((id, t as i64 - (l as u32) as i64)).or_default() += 1;
-                }
-            }
-        }
-        votes
-            .into_iter()
-            .max_by_key(|&(_, v)| v)
-            .map(|((id, _), v)| (id, v))
-    }
-}
-
 /// `search`: how long checking one new clip against the whole library takes.
+/// Modes: `index` (what the bot does: look up the clip's hashes in
+/// `landmark_index`, compare the few candidates), `scan` (the old way: read and
+/// compare every blob), `mem` (every fingerprint already decoded in memory).
 async fn search(db_path: &str, query: &str, rounds: usize, mode: &str) -> Result<()> {
     let pool = db::connect(Path::new(db_path)).await?;
     let fp = fingerprint::fingerprint_file(Path::new(query)).await?;
-    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM fingerprints")
-        .fetch_one(&pool)
-        .await?;
+    let (n, rows): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM fingerprints), (SELECT COUNT(*) FROM landmark_index)",
+    )
+    .fetch_one(&pool)
+    .await?;
     println!(
-        "query {query}: {} landmarks; library: {n} sounds, mode {mode}",
+        "query {query}: {} landmarks; library: {n} sounds, {rows} index rows, mode {mode}",
         fp.len()
     );
-
-    let timed = |label: &str, times: Vec<Duration>| {
-        println!(
-            "  {label:<46} median {:>9}  (min {}, max {})",
-            ms(median(times.clone())),
-            ms(*times.iter().min().unwrap()),
-            ms(*times.iter().max().unwrap())
-        );
-    };
     let (cpu0, wall0) = (cgroup_cpu(), Instant::now());
+    let before = [rusage(0), rusage(-1)];
+    let mut times = Vec::new();
+    let mut found = Vec::new();
     match mode {
-        // Only what the bot does (nothing else loaded), to read its memory and CPU honestly.
-        "scan" => {
-            let before = [rusage(0), rusage(-1)];
-            let mut times = Vec::new();
+        "index" | "scan" => {
             for _ in 0..rounds {
                 let t = Instant::now();
-                std::hint::black_box(similar::find_similar_ids(&pool, &fp, 3).await?);
+                found = if mode == "index" {
+                    similar::find_similar_ids(&pool, &fp, 3).await?
+                } else {
+                    similar::find_similar_ids_scan(&pool, &fp, 3).await?
+                };
                 times.push(t.elapsed());
             }
-            timed("find_similar_ids (production path)", times);
-            report_cpu(before, rounds as u32);
         }
-        // What the bot does: read blobs in batches of 1000, compare each batch on a blocking thread.
-        "db" => {
-            let mut times = Vec::new();
-            let mut found = Vec::new();
-            for _ in 0..rounds {
-                let t = Instant::now();
-                found = similar::find_similar_ids(&pool, &fp, 3).await?;
-                times.push(t.elapsed());
-            }
-            timed("find_similar_ids (read from SQLite + compare)", times);
-            println!(
-                "  best matches: {:?}",
-                found.iter().map(|f| (f.0, f.1.aligned)).collect::<Vec<_>>()
-            );
-
-            let mut load = Vec::new();
-            let mut rows = Vec::new();
-            for _ in 0..rounds {
-                let t = Instant::now();
-                rows = sqlx::query_as::<_, (i64, Vec<u8>)>(
-                    "SELECT sound_id, landmarks FROM fingerprints",
-                )
-                .fetch_all(&pool)
-                .await?;
-                load.push(t.elapsed());
-            }
-            timed("  of which reading every blob", load);
-            let mut cmp = Vec::new();
-            for _ in 0..rounds {
-                let t = Instant::now();
-                let hits = similar::scan_batch(&fp, &rows);
-                cmp.push(t.elapsed());
-                std::hint::black_box(hits);
-            }
-            timed("  of which blob decode + compare (one thread)", cmp);
-            let bytes: usize = rows.iter().map(|r| r.1.len()).sum();
-            println!("  all blobs: {:.1} MB", bytes as f64 / 1048576.0);
-        }
-        // Everything already decoded in memory: what a cache would cost per check.
         "mem" => {
-            let rows: Vec<(i64, Vec<u8>)> =
+            let blobs: Vec<(i64, Vec<u8>)> =
                 sqlx::query_as("SELECT sound_id, landmarks FROM fingerprints")
                     .fetch_all(&pool)
                     .await?;
-            let t = Instant::now();
-            let all: Vec<(i64, Vec<Landmark>)> = rows
+            let all: Vec<(i64, Vec<Landmark>)> = blobs
                 .iter()
                 .map(|(id, b)| (*id, fingerprint::from_blob(b).unwrap()))
                 .collect();
-            println!(
-                "  decoded {} sounds into memory in {}",
-                all.len(),
-                ms(t.elapsed())
-            );
-            drop(rows);
-            let mut times = Vec::new();
+            drop(blobs);
             for _ in 0..rounds {
                 let t = Instant::now();
-                let hits: usize = all
+                let hits = all
                     .iter()
                     .filter(|(_, o)| compare(&fp, o).is_similar())
                     .count();
                 times.push(t.elapsed());
                 std::hint::black_box(hits);
             }
-            timed("compare against every sound, all in memory", times);
         }
-        // Inverted index: build once, then one lookup per landmark of the query.
-        "index" => {
-            let rows: Vec<(i64, Vec<u8>)> =
-                sqlx::query_as("SELECT sound_id, landmarks FROM fingerprints")
-                    .fetch_all(&pool)
-                    .await?;
-            let all: Vec<(i64, Vec<Landmark>)> = rows
-                .iter()
-                .map(|(id, b)| (*id, fingerprint::from_blob(b).unwrap()))
-                .collect();
-            drop(rows);
-            let t = Instant::now();
-            let index = Index::build(&all);
-            println!(
-                "  built index of {} distinct hashes in {}",
-                index.by_hash.len(),
-                ms(t.elapsed())
-            );
-            let mut times = Vec::new();
-            let mut best = None;
-            for _ in 0..rounds {
-                let t = Instant::now();
-                best = index.query(&fp);
-                times.push(t.elapsed());
-            }
-            timed("one query through the index", times);
-            println!("  best: {best:?}");
-        }
-        other => anyhow::bail!("unknown mode {other:?} (scan, db, mem, index)"),
+        other => anyhow::bail!("unknown mode {other:?} (index, scan, mem)"),
     }
+    println!(
+        "  check one clip: median {} (min {}, max {})",
+        ms(median(times.clone())),
+        ms(*times.iter().min().unwrap()),
+        ms(*times.iter().max().unwrap())
+    );
+    println!(
+        "  matches: {:?}",
+        found.iter().map(|f| (f.0, f.1.aligned)).collect::<Vec<_>>()
+    );
+    report_cpu(before, rounds as u32);
     if let (Some(a), Some(b)) = (cpu0, cgroup_cpu()) {
         println!(
             "  container CPU for the whole run: {} (wall {})",
@@ -609,6 +507,70 @@ async fn search(db_path: &str, query: &str, rounds: usize, mode: &str) -> Result
         );
     }
     report_memory();
+    Ok(())
+}
+
+/// `writes`: what the index costs to maintain, on a library that already
+/// exists: saving one more sound (blob + index rows), deleting one, and the
+/// space each table takes.
+async fn writes(db_path: &str, dir: &str, rounds: usize) -> Result<()> {
+    let pool = db::connect(Path::new(db_path)).await?;
+    let real = fingerprints_in(dir).await?;
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sounds")
+        .fetch_one(&pool)
+        .await?;
+    println!("library: {n} sounds");
+    let (mut save, mut delete) = (Vec::new(), Vec::new());
+    for i in 0..rounds {
+        let fp = &real[i % real.len()].1;
+        let mut tx = pool.begin().await?;
+        let id = db::insert(
+            &mut *tx,
+            &db::NewSound {
+                labels: text::Labels {
+                    title: "w".into(),
+                    tags: vec![],
+                },
+                voice_file_id: format!("wv{i}"),
+                voice_unique_id: format!("wvu{i}"),
+                source_unique_id: format!("ws{i}"),
+                original_path: format!("originals/w{i}.mka"),
+                original_bytes: 1,
+                duration_secs: 3.0,
+                added_by: 1,
+            },
+        )
+        .await?;
+        let t = Instant::now();
+        similar::store_fingerprint(&mut *tx, id, fp).await?;
+        tx.commit().await?;
+        save.push(t.elapsed());
+        let t = Instant::now();
+        db::delete(&pool, id).await?;
+        delete.push(t.elapsed());
+    }
+    println!(
+        "  save one fingerprint (blob + index rows): median {}",
+        ms(median(save))
+    );
+    println!(
+        "  delete one sound (cascade to both tables): median {}",
+        ms(median(delete))
+    );
+    let sizes: Result<Vec<(String, i64)>, _> = sqlx::query_as(
+        "SELECT name, SUM(pgsize) FROM dbstat WHERE name IN
+         ('fingerprints', 'landmark_index', 'idx_landmark_index_sound', 'sounds') GROUP BY name",
+    )
+    .fetch_all(&pool)
+    .await;
+    match sizes {
+        Ok(sizes) => {
+            for (name, bytes) in sizes {
+                println!("  {name:<26} {:>8.1} MB", bytes as f64 / 1048576.0);
+            }
+        }
+        Err(e) => println!("  (no dbstat in this SQLite: {e})"),
+    }
     Ok(())
 }
 
@@ -698,9 +660,10 @@ async fn main() -> Result<()> {
         ["stages", file] => stages(file, 50).await,
         ["stages", file, rounds] => stages(file, rounds.parse()?).await,
         ["seed", db, n, dir] => seed(db, n.parse()?, dir).await,
-        ["search", db, query] => search(db, query, 20, "db").await,
-        ["search", db, query, rounds] => search(db, query, rounds.parse()?, "db").await,
+        ["search", db, query] => search(db, query, 20, "index").await,
+        ["search", db, query, rounds] => search(db, query, rounds.parse()?, "index").await,
         ["search", db, query, rounds, mode] => search(db, query, rounds.parse()?, mode).await,
+        ["writes", db, dir] => writes(db, dir, 30).await,
         ["backfill", dir, n] => backfill(dir, n.parse()?).await,
         _ => {
             eprintln!("usage: see the top of examples/fingerprint_perf.rs");
