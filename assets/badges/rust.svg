@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="109" height="20" role="img" aria-label="made with: Rust">
+  <title>made with: Rust</title>
+  <clipPath id="r"><rect width="109" height="20" rx="4"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="71" height="20" fill="#555"/>
+    <rect x="71" width="38" height="20" fill="#B7410E"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana, DejaVu Sans, Geneva, sans-serif" font-size="11">
+    <text x="35.5" y="14">made with</text>
+    <text x="90.0" y="14" font-weight="bold">Rust</text>
+  </g>
+</svg>

@@ -15,9 +15,9 @@
 
 <p align="center">
   <a href="https://github.com/Fedeparg/sound-meme-bot/actions/workflows/ci.yml"><img src="https://github.com/Fedeparg/sound-meme-bot/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <img src="https://img.shields.io/badge/made%20with-Rust-B7410E?logo=rust&logoColor=white" alt="Made with Rust">
-  <img src="https://img.shields.io/badge/Telegram-bot-26A5E4?logo=telegram&logoColor=white" alt="Telegram bot">
-  <img src="https://img.shields.io/badge/self--hosted-Docker-2496ED?logo=docker&logoColor=white" alt="Self-hosted with Docker">
+  <img src="assets/badges/rust.svg" alt="Made with Rust">
+  <img src="assets/badges/telegram.svg" alt="Telegram bot">
+  <img src="assets/badges/docker.svg" alt="Self-hosted with Docker">
 </p>
 
 <p align="center">
