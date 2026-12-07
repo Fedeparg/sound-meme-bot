@@ -62,6 +62,17 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 - **Logs.** Every event is also logged at `info` (`event sent user=… sound=…`),
   next to job errors and warnings. On the NAS: `docker logs sound-meme-bot-sound-meme-bot-1`.
   Set `RUST_LOG=debug` for more.
+- **Alerts** (`src/health.rs`), sent through the NAS bot (`NOTIFY_*`):
+  - *Out of memory:* every 30 s the bot reads the container's cgroup counter
+    (`/sys/fs/cgroup/memory.events`, `oom_kill`) and reports new kills.
+    `compose.yaml` caps memory at 512 MB with no swap on top
+    (`memswap_limit`), so going over kills a process instead of swapping.
+  - *Unclean restart:* a `.running` marker in `DATA_DIR` is removed only on a
+    clean stop. Found at startup, it means the last run crashed, was killed or
+    lost power. Compose sets `stop_signal: SIGINT`, the signal the bot handles,
+    so deploys and `docker stop` count as clean.
+  - *yt-dlp looks broken:* the 3rd YouTube import in a row that fails with an
+    error we don't recognise. Any successful import resets the count.
 - **Rate limits.** Requests to Telegram go through teloxide's `Throttle`
   adaptor, which paces messages to about one per second per chat and waits and
   retries when Telegram answers "too many requests".
@@ -81,6 +92,7 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 | `src/storage.rs` | Storage budget + NAS-bot warning |
 | `src/status.rs` | Live status messages |
 | `src/usage.rs` + `migrations/0002_events.sql` | Usage events, inline suggestions, `/stats` |
+| `src/health.rs` | Owner alerts: out of memory, unclean restart, yt-dlp failing |
 | `src/config.rs` | Settings from env vars |
 
 ## Run it locally
@@ -103,7 +115,7 @@ mkdir -p data && chown 99:100 data   # the bot runs as 99:100 and must own its d
 docker compose up -d --build
 ```
 
-`compose.yaml` limits the container to 2 CPUs and 512 MB of RAM, runs it as
+`compose.yaml` limits the container to 2 CPUs and 512 MB of RAM (no swap), runs it as
 `99:100` (Unraid's `nobody:users`), and stores everything in `./data`. CI
 publishes `ghcr.io/fedeparg/sound-meme-bot:<sha>` (and `:latest`) for every
 commit on `main`, and the NAS deploys it automatically ([DEPLOY.md](DEPLOY.md)).
