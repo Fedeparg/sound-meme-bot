@@ -14,7 +14,7 @@ use std::{
 use teloxide::{
     ApiError, RequestError,
     prelude::*,
-    types::{ChatId, MessageId, ReplyParameters},
+    types::{ChatId, LinkPreviewOptions, MessageId, ReplyParameters},
 };
 
 use crate::TgBot;
@@ -47,6 +47,18 @@ pub fn reply_params(id: MessageId) -> ReplyParameters {
     ReplyParameters::new(id).allow_sending_without_reply()
 }
 
+/// No link preview card under our messages. The help text has an example
+/// YouTube link, and none of the bot's replies needs a preview.
+pub fn no_preview() -> LinkPreviewOptions {
+    LinkPreviewOptions {
+        is_disabled: true,
+        url: None,
+        prefer_small_media: false,
+        prefer_large_media: false,
+        show_above_text: false,
+    }
+}
+
 /// Telegram message ids grow over time within a chat, so "newer" is just "bigger".
 pub fn is_buried(status: MessageId, latest_user: Option<MessageId>) -> bool {
     latest_user.is_some_and(|u| u.0 > status.0)
@@ -72,6 +84,7 @@ impl Status {
         let msg = bot
             .send_message(chat, text)
             .reply_parameters(reply_params(about))
+            .link_preview_options(no_preview())
             .await?;
         Ok(Status {
             bot,
@@ -90,6 +103,7 @@ impl Status {
                 .bot
                 .send_message(self.chat, text)
                 .reply_parameters(reply_params(self.about))
+                .link_preview_options(no_preview())
                 .await
             {
                 Ok(fresh) => {
@@ -103,6 +117,7 @@ impl Status {
         match self
             .bot
             .edit_message_text(self.chat, self.current, text)
+            .link_preview_options(no_preview())
             .await
         {
             Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => {}
@@ -124,6 +139,13 @@ mod tests {
         let p = reply_params(MessageId(7));
         assert_eq!(p.message_id, MessageId(7));
         assert_eq!(p.allow_sending_without_reply, Some(true));
+    }
+
+    #[test]
+    fn no_preview_tells_telegram_to_skip_the_preview() {
+        let json = serde_json::to_value(no_preview()).unwrap();
+        assert_eq!(json["is_disabled"], serde_json::json!(true), "{json}");
+        assert!(json["url"].is_null(), "{json}");
     }
     use std::thread;
 

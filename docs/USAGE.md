@@ -121,9 +121,9 @@ Send the bot the link, a start time, and optionally an end time, title and
 `#tags`:
 
 ```
-youtu.be/ID 1:23                          → 20 s from 1:23
-youtu.be/ID 1:23 1:30 bruh moment #bruh   → just 1:23 to 1:30
-youtu.be/ID?t=83                          → uses the link's own timestamp
+youtu.be/dQw4w9WgXcQ 0:43                         → 20 s from 0:43
+youtu.be/dQw4w9WgXcQ 0:43 0:50 bruh moment #bruh  → just 0:43 to 0:50
+youtu.be/dQw4w9WgXcQ?t=43                         → uses the link's own timestamp
 ```
 
 - **Times** work as in [trimming](#keep-only-part-of-an-upload).

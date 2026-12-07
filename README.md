@@ -40,10 +40,10 @@
 Send these to [@BruhBoxBot](https://t.me/BruhBoxBot) in a private chat:
 
 ```text
-bruh moment #bruh #classic       ← caption on a voice note, audio or video
-0:05 0:12 bruh moment #bruh      ← caption: keep only 0:05 to 0:12
-youtu.be/ID 1:23 bruh #bruh      ← YouTube: 20 s from 1:23
-youtu.be/ID 1:23 1:30            ← YouTube: just 1:23 to 1:30
+bruh moment #bruh #classic            ← caption on a voice note, audio or video
+0:05 0:12 bruh moment #bruh           ← caption: keep only 0:05 to 0:12
+youtu.be/dQw4w9WgXcQ 0:43 bruh #bruh  ← YouTube: 20 s from 0:43
+youtu.be/dQw4w9WgXcQ 0:43 0:50        ← YouTube: just 0:43 to 0:50
 ```
 
 Then, in any chat: **`@BruhBoxBot bruh`** and tap a result.
