@@ -1,0 +1,19 @@
+# docker compose up -d
+# On Unraid: put this folder (with your .env) somewhere like
+# /mnt/user/appdata/sound-meme-bot and run compose from there.
+services:
+  sound-meme-bot:
+    image: ghcr.io/fedeparg/sound-meme-bot:latest
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      - ./data:/data
+    # Unraid's appdata belongs to nobody:users (99:100).
+    user: "99:100"
+    # Don't let the bot hog the NAS: ffmpeg jobs are capped by MAX_JOBS too.
+    cpus: 2
+    mem_limit: 512m
+    pids_limit: 256

@@ -15,3 +15,7 @@ tokio = { version = "1", features = ["full"] }
 
 [dev-dependencies]
 serde_json = "1.0.157"
+
+[profile.release]
+# Smaller binary: drop debug symbols.
+strip = true
