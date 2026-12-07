@@ -17,7 +17,7 @@ use crate::{
     commands::Command,
     db,
     jobs::{self, Job, Source},
-    status::reply_params,
+    status::{no_preview, reply_params},
     storage,
     text::{self, parse_labels},
     usage::{self, Event, Kind},
@@ -105,6 +105,7 @@ pub async fn on_command(
     };
     bot.send_message(msg.chat.id, reply)
         .reply_parameters(reply_params(msg.id))
+        .link_preview_options(no_preview())
         .await?;
     Ok(())
 }
@@ -123,6 +124,7 @@ pub async fn on_message(bot: TgBot, msg: Message, me: Me, state: AppState) -> Ha
         let reply_error = |why: String| {
             bot.send_message(msg.chat.id, format!("❌ {why}"))
                 .reply_parameters(reply_params(msg.id))
+                .link_preview_options(no_preview())
         };
         let upload = match found {
             Ok(upload) => upload,
@@ -130,6 +132,7 @@ pub async fn on_message(bot: TgBot, msg: Message, me: Me, state: AppState) -> Ha
                 // The problem already carries the how-to.
                 bot.send_message(msg.chat.id, problem.reply(max))
                     .reply_parameters(reply_params(msg.id))
+                    .link_preview_options(no_preview())
                     .await?;
                 return Ok(());
             }
@@ -165,6 +168,7 @@ pub async fn on_message(bot: TgBot, msg: Message, me: Me, state: AppState) -> Ha
             let reply = rename(&state, user, id, new_text).await?;
             bot.send_message(msg.chat.id, reply)
                 .reply_parameters(reply_params(msg.id))
+                .link_preview_options(no_preview())
                 .await?;
             return Ok(());
         }
@@ -189,6 +193,7 @@ pub async fn on_message(bot: TgBot, msg: Message, me: Me, state: AppState) -> Ha
             Err(problem) => {
                 bot.send_message(msg.chat.id, problem.reply(max))
                     .reply_parameters(reply_params(msg.id))
+                    .link_preview_options(no_preview())
                     .await?;
                 return Ok(());
             }
@@ -198,6 +203,7 @@ pub async fn on_message(bot: TgBot, msg: Message, me: Me, state: AppState) -> Ha
     // 4. Anything else.
     bot.send_message(msg.chat.id, fallback_text(max))
         .reply_parameters(reply_params(msg.id))
+        .link_preview_options(no_preview())
         .await?;
     Ok(())
 }
@@ -226,7 +232,7 @@ async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
             job.chat,
             format!("⏳ You already have {limit} files processing. Send this one again when they're done."),
         )
-        .reply_parameters(reply_params(job.message))
+        .reply_parameters(reply_params(job.message)).link_preview_options(no_preview())
         .await?;
         return Ok(());
     };
