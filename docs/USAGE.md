@@ -1,7 +1,8 @@
 # Using the bot
 
-Everything the bot can do, with the exact syntax. The short version is in the
-[README](../README.md); `/help` in the bot shows the essentials too.
+Everything [@BruhBoxBot](https://t.me/BruhBoxBot) can do, with the exact
+syntax. The short version is in the [README](../README.md); `/help` in the bot
+shows the essentials too. If you run your own copy, use its username instead.
 
 - [Add a sound](#add-a-sound)
 - [Find and send a sound](#find-and-send-a-sound)
@@ -33,7 +34,7 @@ bruh moment #bruh #classic
 In **any** chat, type the bot's username and a few words:
 
 ```
-@yourbot bruh
+@BruhBoxBot bruh
 ```
 
 Tap a result and it's sent as a voice message, as if you'd recorded it.

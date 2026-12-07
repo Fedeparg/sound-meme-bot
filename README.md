@@ -6,7 +6,11 @@
 
 <p align="center">
   <b>A soundboard that lives in your Telegram chats.</b><br>
-  Save a clip once, then send it anywhere by typing <code>@yourbot bruh</code>.
+  Save a clip once, then send it anywhere by typing <code>@BruhBoxBot bruh</code>.
+</p>
+
+<p align="center">
+  <a href="https://t.me/BruhBoxBot"><img src="https://img.shields.io/badge/Try%20it-%40BruhBoxBot-5B2A86?style=for-the-badge&logo=telegram&logoColor=white" alt="Try it: @BruhBoxBot on Telegram"></a>
 </p>
 
 <p align="center">
@@ -17,7 +21,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/demo.svg" alt="1: send the bot a voice note captioned 'bruh moment #bruh' and it replies 'Saved as sound #12'. 2: in a group chat, type '@yourbot bruh' and pick from a list of matching sounds. 3: the sound is sent to the group as a voice message." width="100%">
+  <img src="assets/demo.svg" alt="1: send the bot a voice note captioned 'bruh moment #bruh' and it replies 'Saved as sound #12'. 2: in a group chat, type '@BruhBoxBot bruh' and pick from a list of matching sounds. 3: the sound is sent to the group as a voice message." width="100%">
 </p>
 
 ## What it does
@@ -25,7 +29,7 @@
 | | |
 |---|---|
 | 🎙️ **Add anything** | Voice notes, audio files, videos. Caption them with a title and `#tags`. |
-| 🔎 **Find it anywhere** | Type `@yourbot` and a few words in any chat. Accents and case don't matter. |
+| 🔎 **Find it anywhere** | Type `@BruhBoxBot` and a few words in any chat. Accents and case don't matter. |
 | ✂️ **Keep the good bit** | `0:05 0:12 bruh` keeps just those seconds. Works on forwarded voice notes too. |
 | 🎬 **Grab it from YouTube** | Send a link and a start time, and the bot cuts the clip for you. |
 | 👥 **One shared library** | Everyone adds, everyone uses. You can rename or delete only your own sounds. |
@@ -33,7 +37,7 @@
 
 ## Cheat sheet
 
-Send these to the bot in a private chat:
+Send these to [@BruhBoxBot](https://t.me/BruhBoxBot) in a private chat:
 
 ```text
 bruh moment #bruh #classic       ← caption on a voice note, audio or video
@@ -42,7 +46,7 @@ youtu.be/ID 1:23 bruh #bruh      ← YouTube: 20 s from 1:23
 youtu.be/ID 1:23 1:30            ← YouTube: just 1:23 to 1:30
 ```
 
-Then, in any chat: **`@yourbot bruh`** and tap a result.
+Then, in any chat: **`@BruhBoxBot bruh`** and tap a result.
 
 | Command | |
 |---|---|
@@ -65,8 +69,8 @@ Clips can be up to 20 seconds. Every rule and edge case is in the
 
 ## Run your own
 
-Create a bot with [@BotFather](https://t.me/BotFather) and turn on inline mode
-(`/setinline`), then:
+Want your own copy, with its own library? Create a bot with
+[@BotFather](https://t.me/BotFather), turn on inline mode (`/setinline`), then:
 
 ```bash
 cp .env.example .env                  # put the token in TELOXIDE_TOKEN
