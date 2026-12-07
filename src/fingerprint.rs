@@ -142,26 +142,63 @@ pub struct Peak {
     pub mag: f32,
 }
 
-/// `dst[i] = max(dst[i], src[i])` for every `i`: the one loop every max filter
-/// below is built from. Plain slices of equal length, no branches that depend
-/// on neighbours, so the compiler turns it into SIMD `max` instructions.
+/// `dst[i] = max(dst[i], src[i])` for every `i`: the time direction of the
+/// neighbourhood max is built from it. It works on fixed blocks of 8 floats: the compiler
+/// turns a fixed-size block into SIMD `max` instructions on any target, while
+/// a plain slice loop was vectorized on a Mac but not in the Linux container.
 fn max_into(dst: &mut [f32], src: &[f32]) {
-    for (d, &s) in dst.iter_mut().zip(src) {
-        // A select, not a conditional store, so the loop vectorizes.
-        *d = if s > *d { s } else { *d };
+    let n = dst.len().min(src.len());
+    let (dst_blocks, dst_rest) = dst[..n].as_chunks_mut::<8>();
+    let (src_blocks, src_rest) = src[..n].as_chunks::<8>();
+    for (d, s) in dst_blocks.iter_mut().zip(src_blocks) {
+        for i in 0..8 {
+            d[i] = d[i].max(s[i]);
+        }
+    }
+    for (d, &s) in dst_rest.iter_mut().zip(src_rest) {
+        *d = d.max(s);
     }
 }
 
 /// Sliding-window maximum: `dst[i]` is the maximum of `src` within `radius`
-/// of `i`. Instead of scanning a window per position it takes the maximum of
-/// the whole row against the row shifted by 1, 2, ... `radius` places each
-/// way; each pass is a straight loop over contiguous floats (SIMD-friendly).
-fn max_filter(src: &[f32], dst: &mut [f32], radius: usize) {
-    let len = src.len().min(dst.len());
-    dst[..len].copy_from_slice(&src[..len]);
-    for k in 1..=radius.min(len.saturating_sub(1)) {
-        max_into(&mut dst[..len - k], &src[k..len]);
-        max_into(&mut dst[k..len], &src[..len - k]);
+/// of `i` (van Herk / Gil-Werman): about three comparisons per element
+/// however wide the window is. Per window of width `w`, the row is cut into
+/// blocks of `w`; every window then covers the end of one block and the start
+/// of the next, so it is the larger of a suffix maximum and a prefix maximum,
+/// both computed in one sweep. `scratch` is reused between rows.
+fn max_filter(src: &[f32], dst: &mut [f32], radius: usize, scratch: &mut Vec<f32>) {
+    let n = src.len().min(dst.len());
+    if n == 0 {
+        return;
+    }
+    let (w, m) = (2 * radius + 1, n + 2 * radius);
+    // `padded` is the row with `radius` minimum values on each side, so every
+    // window is a full `w` wide and the edges need no special case.
+    scratch.clear();
+    scratch.resize(3 * m, f32::MIN);
+    let (padded, rest) = scratch.split_at_mut(m);
+    let (prefix, suffix) = rest.split_at_mut(m);
+    padded[radius..radius + n].copy_from_slice(&src[..n]);
+    let mut at = 0; // position inside the current block
+    for j in 0..m {
+        prefix[j] = if at == 0 {
+            padded[j]
+        } else {
+            prefix[j - 1].max(padded[j])
+        };
+        at = if at + 1 == w { 0 } else { at + 1 };
+    }
+    let mut at = (m - 1) % w; // position of the last element inside its block
+    for j in (0..m).rev() {
+        suffix[j] = if at == w - 1 || j == m - 1 {
+            padded[j]
+        } else {
+            suffix[j + 1].max(padded[j])
+        };
+        at = if at == 0 { w - 1 } else { at - 1 };
+    }
+    for (i, out) in dst[..n].iter_mut().enumerate() {
+        *out = suffix[i].max(prefix[i + w - 1]);
     }
 }
 
@@ -170,11 +207,13 @@ fn max_filter(src: &[f32], dst: &mut [f32], radius: usize) {
 /// frame), then along time (frame against frame, bin by bin).
 pub fn dilate(spec: &[f32], frames: usize) -> Vec<f32> {
     let mut along_freq = vec![0.0f32; spec.len()];
+    let mut scratch = Vec::new();
     for f in 0..frames {
         max_filter(
             &spec[f * BINS..(f + 1) * BINS],
             &mut along_freq[f * BINS..(f + 1) * BINS],
             PEAK_FREQ_RADIUS,
+            &mut scratch,
         );
     }
     let mut dilated = vec![0.0f32; spec.len()];
@@ -690,15 +729,44 @@ mod tests {
     }
 
     #[test]
+    fn max_filter_matches_a_plain_scan_for_every_length_and_radius() {
+        let mut x = 0x1234_5678_9ABC_DEF1u64;
+        let mut scratch = Vec::new();
+        for len in 1..40usize {
+            let src: Vec<f32> = (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 44) as f32
+                })
+                .collect();
+            for radius in 0..45usize {
+                let want: Vec<f32> = (0..len)
+                    .map(|i| {
+                        let (lo, hi) = (i.saturating_sub(radius), (i + radius + 1).min(len));
+                        src[lo..hi].iter().copied().fold(f32::MIN, f32::max)
+                    })
+                    .collect();
+                let mut got = vec![0.0; len];
+                max_filter(&src, &mut got, radius, &mut scratch);
+                assert_eq!(got, want, "len {len} radius {radius}");
+            }
+        }
+    }
+
+    #[test]
     fn max_filter_covers_the_edges_and_radius_zero() {
         let src = [1.0, 5.0, 2.0, 3.0, 0.0];
         let mut dst = [0.0; 5];
-        max_filter(&src, &mut dst, 1);
+        let mut scratch = Vec::new();
+        max_filter(&src, &mut dst, 1, &mut scratch);
         assert_eq!(dst, [5.0, 5.0, 5.0, 3.0, 3.0]);
-        max_filter(&src, &mut dst, 0);
+        max_filter(&src, &mut dst, 0, &mut scratch);
         assert_eq!(dst, src);
-        max_filter(&src, &mut dst, 100);
+        max_filter(&src, &mut dst, 100, &mut scratch);
         assert_eq!(dst, [5.0; 5]);
+        max_filter(&[], &mut [], 3, &mut scratch);
     }
 
     // ---- landmarks ----
