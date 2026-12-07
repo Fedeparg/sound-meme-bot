@@ -107,27 +107,29 @@ Needs Rust, `ffmpeg` and `ffprobe`. For YouTube imports also `yt-dlp` and a JS r
 2. `cp .env.example .env`, then put the token in `TELOXIDE_TOKEN`. `.env` is git-ignored, so never commit it.
 3. `cargo run`
 
-## Run it with Docker (Unraid)
+## Run it with Docker (locally)
 
 ```bash
 mkdir -p data && chown 99:100 data   # the bot runs as 99:100 and must own its data folder
 docker compose up -d --build
 ```
 
-`compose.yaml` limits the container to 2 CPUs and 512 MB of RAM, runs it as `99:100` (Unraid's `nobody:users`), and stores everything in `./data`. CI publishes `ghcr.io/fedeparg/sound-meme-bot:latest` on every merge to `main`, so on the NAS you can `docker compose pull && docker compose up -d` without building.
+`compose.yaml` limits the container to 2 CPUs and 512 MB of RAM, runs it as `99:100` (Unraid's `nobody:users`), and stores everything in `./data`. CI publishes `ghcr.io/fedeparg/sound-meme-bot:<sha>` (and `:latest`) for every commit on `main`; the NAS deploys it automatically (next section).
 
 The image is a multi-stage build. Dependencies are compiled in their own cached layer. ffmpeg comes as prebuilt static binaries (not compiled), and the runtime is distroless: no shell, just glibc and CA certificates.
 
 YouTube support adds two prebuilt binaries (about 41 MB in total): the official standalone `yt-dlp_linux` (`_aarch64` on arm64), checked against the release's `SHA2-256SUMS`, and a **QuickJS-NG** JavaScript engine (~2.5 MB). Since late 2025 yt-dlp must run JavaScript to get YouTube audio. Its default runtime, Deno, is about 130 MB; QuickJS-NG does the job in a single static file, selected by `/etc/yt-dlp.conf`. The standalone yt-dlp needs a writable `/tmp` (distroless has one) and nothing else; its cache goes to `/data/.cache`. Don't run the container with a read-only `/tmp`.
 
-## Where the token lives
+## Deploying and where the token lives
 
-Only where the bot runs. It's never in git, the Docker image (which is public) or CI.
+Production runs on the NAS. A self-hosted GitHub runner deploys every commit
+merged to `main` once CI passes, pulling the exact image CI tested. The bot token
+and the other settings live in GitHub, in a `production` **environment** that only
+`main` can use. They're never in git or in the (public) image. Full setup,
+including the safety rules for a runner on a public repo: [docs/DEPLOY.md](docs/DEPLOY.md).
 
-- **NAS (production):** `/mnt/user/appdata/sound-meme-bot/.env`, next to `compose.yaml`, with `chmod 600`. If you use Unraid's Docker UI instead of compose, add `TELOXIDE_TOKEN` as a variable in the container template. Keep a copy in your password manager.
 - **Mac (development):** use a **separate test bot** (a second `/newbot` in BotFather) in your local `.env`. Two copies of the bot running with the same token kick each other off Telegram's update stream.
-- **Updates:** CI publishes the image, and the NAS pulls it (`docker compose pull && docker compose up -d`). Nothing has to reach into the NAS, so GitHub never needs the token.
-- **Leaked token:** `/revoke` in BotFather, then update `.env`.
+- **Leaked token:** `/revoke` in BotFather, then update the `TELOXIDE_TOKEN` secret and re-run the deploy.
 
 ## Configuration
 
