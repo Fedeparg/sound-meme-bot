@@ -29,6 +29,7 @@ use crate::{
     status::{Status, reply_params},
     storage,
     text::{self, Labels},
+    youtube,
 };
 
 /// An error whose message is meant for the user ("too long", "storage full").
@@ -115,18 +116,29 @@ impl Drop for UserSlot {
     }
 }
 
+/// Where the audio comes from.
+pub enum Source {
+    /// A file the user sent to the bot.
+    Telegram {
+        file_id: FileId,
+        /// Voice messages are already OGG/Opus: reuse them instead of re-encoding.
+        is_voice: bool,
+    },
+    /// Part of a YouTube video, fetched with yt-dlp.
+    YouTube(youtube::Clip),
+}
+
 /// What the user sent us, already validated by the handler.
 pub struct Job {
     pub chat: ChatId,
     pub user: UserId,
-    /// The user's message with the file; statuses and results reply to it.
+    /// The user's message with the file or link; statuses and results reply to it.
     pub message: MessageId,
-    pub file_id: FileId,
+    pub source: Source,
     pub source_unique_id: String,
-    /// Voice messages are already OGG/Opus: reuse them instead of re-encoding.
-    pub is_voice: bool,
     pub labels: Option<Labels>,
     /// Fallback title (audio title / file name) when there's no caption.
+    /// For YouTube clips the video's own title is used instead.
     pub fallback_title: Option<String>,
 }
 
@@ -179,11 +191,21 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
     }
 
     // 2. Download into a private scratch folder (deleted automatically on drop).
-    status.set("⬇️ Downloading your audio…").await;
     tokio::fs::create_dir_all(cfg.work_dir()).await?;
     let work = tempfile::tempdir_in(cfg.work_dir())?;
-    let input = work.path().join("input");
-    download(bot, &job.file_id, &input).await?;
+    let (input, title_from_source) = match &job.source {
+        Source::Telegram { file_id, .. } => {
+            status.set("⬇️ Downloading your audio…").await;
+            let input = work.path().join("input");
+            download(bot, file_id, &input).await?;
+            (input, None)
+        }
+        Source::YouTube(clip) => {
+            status.set("⬇️ Downloading the clip from YouTube…").await;
+            let got = youtube::download(&cfg.ytdlp_path, clip, work.path()).await?;
+            (got.path, Some(got.title))
+        }
+    };
 
     // 3. Inspect and keep the original audio.
     status.set("🎛️ Processing…").await;
@@ -192,8 +214,12 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
         user_err("I couldn't find any audio in that file.")
     })?;
     if media::too_long(probe.duration_secs, cfg.max_clip_seconds) {
+        let advice = match job.source {
+            Source::Telegram { .. } => "Trim it and send it again.",
+            Source::YouTube(_) => "Pick a shorter part of the video.",
+        };
         return Err(user_err(format!(
-            "That's {:.0} s long; the limit is {} s. Trim it and send it again.",
+            "That's {:.0} s long; the limit is {} s. {advice}",
             probe.duration_secs, cfg.max_clip_seconds
         )));
     }
@@ -214,14 +240,19 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
 
     // 4. Get a voice version on Telegram. A voice message is resent by file_id
     //    (no upload); anything else is converted to OGG/Opus and uploaded.
-    let voice_input = if job.is_voice {
-        InputFile::file_id(job.file_id.clone())
-    } else {
-        status.set("🎛️ Converting to a voice message…").await;
-        let ogg = work.path().join("voice.ogg");
-        media::to_voice(&original, &ogg).await?;
-        status.set("📤 Uploading…").await;
-        InputFile::file(ogg)
+    //    A YouTube clip is never "already a voice": always converted.
+    let voice_input = match &job.source {
+        Source::Telegram {
+            file_id,
+            is_voice: true,
+        } => InputFile::file_id(file_id.clone()),
+        _ => {
+            status.set("🎛️ Converting to a voice message…").await;
+            let ogg = work.path().join("voice.ogg");
+            media::to_voice(&original, &ogg).await?;
+            status.set("📤 Uploading…").await;
+            InputFile::file(ogg)
+        }
     };
     let sent = bot
         .send_voice(job.chat, voice_input)
@@ -234,7 +265,10 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
     //    can't both squeeze into the last few MB.
     let labels = job.labels.clone().unwrap_or_else(|| Labels {
         title: text::truncate_chars(
-            job.fallback_title.as_deref().unwrap_or("untitled"),
+            job.fallback_title
+                .as_deref()
+                .or(title_from_source.as_deref())
+                .unwrap_or("untitled"),
             text::MAX_TITLE_CHARS,
         ),
         tags: vec![],
@@ -317,7 +351,8 @@ async fn save(
         ));
     }
 
-    // file_unique_id is URL-safe base64, so it's a safe file name.
+    // file_unique_id is URL-safe base64 and YouTube ids are `yt-<id>-<ms>-<ms>`
+    // (letters, digits, `-`, `_`), so both are safe file names.
     let relative = format!("originals/{}.mka", job.source_unique_id);
     let dest = cfg.data_dir.join(&relative);
     tokio::fs::create_dir_all(cfg.originals_dir()).await?;

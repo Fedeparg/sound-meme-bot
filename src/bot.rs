@@ -14,10 +14,11 @@ use crate::{
     AppState,
     commands::Command,
     db,
-    jobs::{self, Job, MAX_JOBS_PER_USER},
+    jobs::{self, Job, MAX_JOBS_PER_USER, Source},
     status::reply_params,
     storage,
     text::{self, parse_labels},
+    youtube,
 };
 
 pub type HandlerResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -27,14 +28,29 @@ pub const MAX_DOWNLOAD_BYTES: u32 = 20 * 1024 * 1024;
 /// Telegram shows at most 50 inline results per page.
 pub const INLINE_PAGE: i64 = 50;
 
-const HELP: &str = "🔊 Sound-meme bot
+/// The /help text. `bot_username` and the clip limit are filled in here.
+pub fn help_text(bot_username: &str, max_clip_seconds: u32) -> String {
+    format!(
+        "🔊 Sound-meme bot
 
 Add a sound: send me a voice message, an audio file or a video. Put the title and #tags in the caption, like:
   bruh moment #bruh #classic
 
-Use a sound: in any chat, type @{bot} and a few words, then tap a result.
+{}
 
-/mine lists your sounds. /rename and /delete work on your own sounds.";
+Use a sound: in any chat, type @{bot_username} and a few words, then tap a result.
+
+/mine lists your sounds. /rename and /delete work on your own sounds.",
+        youtube::howto(max_clip_seconds)
+    )
+}
+
+/// Reply to a message that is none of the things we understand.
+pub fn fallback_text(max_clip_seconds: u32) -> String {
+    format!(
+        "Send me a voice message, audio file or video to add a sound, or a YouTube link with a start time (up to {max_clip_seconds} s). /help for more."
+    )
+}
 
 // ---------- handlers ----------
 
@@ -49,7 +65,7 @@ pub async fn on_command(
         return Ok(());
     };
     let reply = match cmd {
-        Command::Start | Command::Help => HELP.replace("{bot}", me.username()),
+        Command::Start | Command::Help => help_text(me.username(), state.cfg.max_clip_seconds),
         Command::Mine => {
             let sounds = db::list_by_user(&state.pool, user.0 as i64, 100).await?;
             if sounds.is_empty() {
@@ -99,46 +115,20 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
                 .await?;
             return Ok(());
         }
-        // Exact duplicate (same Telegram file): show the existing sound instead.
-        if let Some(existing) = db::find_by_unique_id(&state.pool, &media.unique_id).await? {
-            bot.send_voice(
-                msg.chat.id,
-                InputFile::file_id(FileId(existing.voice_file_id)),
-            )
-            .caption(format!(
-                "This one is already saved as sound #{}: {}",
-                existing.id, existing.title
-            ))
-            .reply_parameters(reply_params(msg.id))
-            .await?;
-            return Ok(());
-        }
-        let Some(slot) = state.queue.try_reserve(user) else {
-            bot.send_message(
-                msg.chat.id,
-                format!("⏳ You already have {MAX_JOBS_PER_USER} files processing. Send this one again when they're done."),
-            )
-            .reply_parameters(reply_params(msg.id))
-            .await?;
-            return Ok(());
-        };
         let labels = msg.caption().and_then(parse_labels);
-        jobs::spawn(
-            bot,
-            state,
-            Job {
-                chat: msg.chat.id,
-                user,
-                message: msg.id,
+        let job = Job {
+            chat: msg.chat.id,
+            user,
+            message: msg.id,
+            source: Source::Telegram {
                 file_id: media.file_id,
-                source_unique_id: media.unique_id,
                 is_voice: media.is_voice,
-                labels,
-                fallback_title: media.fallback_title,
             },
-            slot,
-        );
-        return Ok(());
+            source_unique_id: media.unique_id,
+            labels,
+            fallback_title: media.fallback_title,
+        };
+        return enqueue(bot, state, job).await;
     }
 
     // 2. A text reply to one of our "Saved as sound #N" messages: rename it.
@@ -157,13 +147,63 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
         }
     }
 
-    // 3. Anything else.
-    bot.send_message(
-        msg.chat.id,
-        "Send me a voice message, audio file or video to add a sound. /help for more.",
-    )
-    .reply_parameters(reply_params(msg.id))
-    .await?;
+    // 3. A YouTube link with times.
+    let max = state.cfg.max_clip_seconds;
+    if let Some(parsed) = msg.text().and_then(|t| youtube::parse_message(t, max)) {
+        match parsed {
+            Ok(request) => {
+                let job = Job {
+                    chat: msg.chat.id,
+                    user,
+                    message: msg.id,
+                    source_unique_id: request.clip.unique_id(),
+                    source: Source::YouTube(request.clip),
+                    labels: parse_labels(&request.rest),
+                    // The job fills in the video's title if there's no caption.
+                    fallback_title: None,
+                };
+                return enqueue(bot, state, job).await;
+            }
+            Err(problem) => {
+                bot.send_message(msg.chat.id, problem.reply(max))
+                    .reply_parameters(reply_params(msg.id))
+                    .await?;
+                return Ok(());
+            }
+        }
+    }
+
+    // 4. Anything else.
+    bot.send_message(msg.chat.id, fallback_text(max))
+        .reply_parameters(reply_params(msg.id))
+        .await?;
+    Ok(())
+}
+
+/// Shared by files and YouTube links: show the existing sound if it's a
+/// duplicate, enforce the per-user limit, then process in the background.
+async fn enqueue(bot: Bot, state: AppState, job: Job) -> HandlerResult {
+    // Exact duplicate (same Telegram file, or same video and times).
+    if let Some(existing) = db::find_by_unique_id(&state.pool, &job.source_unique_id).await? {
+        bot.send_voice(job.chat, InputFile::file_id(FileId(existing.voice_file_id)))
+            .caption(format!(
+                "This one is already saved as sound #{}: {}",
+                existing.id, existing.title
+            ))
+            .reply_parameters(reply_params(job.message))
+            .await?;
+        return Ok(());
+    }
+    let Some(slot) = state.queue.try_reserve(job.user) else {
+        bot.send_message(
+            job.chat,
+            format!("⏳ You already have {MAX_JOBS_PER_USER} files processing. Send this one again when they're done."),
+        )
+        .reply_parameters(reply_params(job.message))
+        .await?;
+        return Ok(());
+    };
+    jobs::spawn(bot, state, job, slot);
     Ok(())
 }
 
@@ -313,6 +353,32 @@ pub fn next_offset(offset: i64, got: usize, page: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_mentions_the_bot_and_the_configured_limit() {
+        let h = help_text("memebot", 20);
+        assert!(h.contains("@memebot"));
+        assert!(h.contains("at most 20 s"));
+        assert!(h.contains("youtu.be/ID 1:23"));
+        let h = help_text("memebot", 8);
+        assert!(h.contains("at most 8 s"));
+        assert!(!h.contains("20 s"));
+    }
+
+    #[test]
+    fn help_still_explains_uploads_and_commands() {
+        let h = help_text("b", 20);
+        assert!(h.contains("voice message"));
+        assert!(h.contains("/mine"));
+        assert!(!h.contains('{'), "no unfilled placeholder: {h}");
+    }
+
+    #[test]
+    fn fallback_text_mentions_youtube_and_the_limit() {
+        let t = fallback_text(15);
+        assert!(t.contains("YouTube"));
+        assert!(t.contains("15 s"));
+    }
 
     /// Build a Telegram `Message` from JSON, the same way teloxide parses real updates.
     fn message(extra: serde_json::Value) -> Message {

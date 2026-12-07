@@ -10,9 +10,6 @@
 //!
 //! Everything before `download` is pure (no I/O), so it is easy to unit-test.
 
-// Wired into the bot in the next commit.
-#![allow(dead_code)]
-
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
