@@ -14,8 +14,7 @@ use std::{
 use teloxide::{
     ApiError, RequestError,
     prelude::*,
-    sugar::request::RequestReplyExt,
-    types::{ChatId, MessageId},
+    types::{ChatId, MessageId, ReplyParameters},
 };
 
 /// Newest message id the user sent, per chat. Shared by all handlers.
@@ -40,6 +39,12 @@ impl ChatActivity {
     }
 }
 
+/// Reply to a message, but still send if the user deleted it meanwhile
+/// (otherwise Telegram rejects the whole message with "message to be replied not found").
+pub fn reply_params(id: MessageId) -> ReplyParameters {
+    ReplyParameters::new(id).allow_sending_without_reply()
+}
+
 /// Telegram message ids grow over time within a chat, so "newer" is just "bigger".
 pub fn is_buried(status: MessageId, latest_user: Option<MessageId>) -> bool {
     latest_user.is_some_and(|u| u.0 > status.0)
@@ -62,7 +67,10 @@ impl Status {
         activity: ChatActivity,
         text: &str,
     ) -> Result<Self, RequestError> {
-        let msg = bot.send_message(chat, text).reply_to(about).await?;
+        let msg = bot
+            .send_message(chat, text)
+            .reply_parameters(reply_params(about))
+            .await?;
         Ok(Status {
             bot,
             chat,
@@ -79,7 +87,7 @@ impl Status {
             match self
                 .bot
                 .send_message(self.chat, text)
-                .reply_to(self.about)
+                .reply_parameters(reply_params(self.about))
                 .await
             {
                 Ok(fresh) => {
@@ -108,6 +116,13 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies_survive_a_deleted_original() {
+        let p = reply_params(MessageId(7));
+        assert_eq!(p.message_id, MessageId(7));
+        assert_eq!(p.allow_sending_without_reply, Some(true));
+    }
     use std::thread;
 
     #[test]

@@ -6,9 +6,10 @@
 //! once, the rest wait their turn (and the user sees their place in line).
 
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -19,12 +20,13 @@ use teloxide::{
     prelude::*,
     types::{FileId, InputFile, MessageId},
 };
+use tokio::io::AsyncWriteExt;
 
 use crate::{
     AppState,
     db::{self, NewSound},
     media,
-    status::Status,
+    status::{Status, reply_params},
     storage,
     text::{self, Labels},
 };
@@ -45,11 +47,17 @@ fn user_err(msg: impl Into<String>) -> anyhow::Error {
     UserError(msg.into()).into()
 }
 
-/// Shared queue state: the semaphore plus a counter of waiting jobs.
+/// Most files one user can have in the queue at once. The bot is public:
+/// this stops one person from flooding it with 200 uploads.
+pub const MAX_JOBS_PER_USER: usize = 3;
+
+/// Shared queue state: the semaphore, a counter of waiting jobs, and how many
+/// jobs each user has in flight.
 #[derive(Clone)]
 pub struct Queue {
     permits: Arc<tokio::sync::Semaphore>,
     waiting: Arc<AtomicUsize>,
+    per_user: Arc<Mutex<HashMap<UserId, usize>>>,
 }
 
 impl Queue {
@@ -57,6 +65,52 @@ impl Queue {
         Queue {
             permits: Arc::new(tokio::sync::Semaphore::new(max_jobs)),
             waiting: Arc::new(AtomicUsize::new(0)),
+            per_user: Arc::default(),
+        }
+    }
+
+    /// Reserve one of the user's slots, or `None` if they're at the limit.
+    /// The slot is given back automatically when the returned guard is dropped.
+    pub fn try_reserve(&self, user: UserId) -> Option<UserSlot> {
+        let mut map = self.per_user.lock().unwrap();
+        let count = map.entry(user).or_insert(0);
+        if *count >= MAX_JOBS_PER_USER {
+            return None;
+        }
+        *count += 1;
+        Some(UserSlot {
+            per_user: self.per_user.clone(),
+            user,
+        })
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self, user: UserId) -> usize {
+        self.per_user
+            .lock()
+            .unwrap()
+            .get(&user)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// RAII guard: "Resource Acquisition Is Initialization". Holding it means one
+/// slot is taken; `Drop` runs when it goes out of scope (job finished, failed,
+/// or even panicked) and frees the slot, so it can never leak.
+pub struct UserSlot {
+    per_user: Arc<Mutex<HashMap<UserId, usize>>>,
+    user: UserId,
+}
+
+impl Drop for UserSlot {
+    fn drop(&mut self) {
+        let mut map = self.per_user.lock().unwrap();
+        if let Some(count) = map.get_mut(&self.user) {
+            *count -= 1;
+            if *count == 0 {
+                map.remove(&self.user); // don't keep an entry for every user forever
+            }
         }
     }
 }
@@ -77,8 +131,10 @@ pub struct Job {
 }
 
 /// Start processing in the background and return right away.
-pub fn spawn(bot: Bot, state: AppState, job: Job) {
+/// `slot` is held for the whole job and released when the task ends.
+pub fn spawn(bot: Bot, state: AppState, job: Job, slot: UserSlot) {
     tokio::spawn(async move {
+        let _slot = slot;
         let (chat, message) = (job.chat, job.message);
         let mut status = match Status::post(
             bot.clone(),
@@ -109,16 +165,18 @@ pub fn spawn(bot: Bot, state: AppState, job: Job) {
 async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Result<()> {
     let cfg = &state.cfg;
 
-    // 1. Wait for a free slot. `waiting` is only for the "N ahead of you" message.
+    // 1. Wait for a free slot. `waiting` is only for the status message.
     let ahead = state.queue.waiting.fetch_add(1, Ordering::SeqCst);
-    let permits = state.queue.permits.available_permits();
-    if permits == 0 {
-        status
-            .set(&format!("⏳ Queued, {ahead} ahead of you…"))
-            .await;
+    if state.queue.permits.available_permits() == 0 {
+        status.set(&queued_text(ahead)).await;
     }
-    let _permit = state.queue.permits.acquire().await?; // released when dropped
+    let permit = state.queue.permits.acquire().await?; // released when dropped
     state.queue.waiting.fetch_sub(1, Ordering::SeqCst);
+
+    // Someone may have saved the same file while we waited.
+    if let Some(existing) = db::find_by_unique_id(&state.pool, &job.source_unique_id).await? {
+        return Err(already_saved(&existing));
+    }
 
     // 2. Download into a private scratch folder (deleted automatically on drop).
     status.set("⬇️ Downloading your audio…").await;
@@ -168,7 +226,7 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
     let sent = bot
         .send_voice(job.chat, voice_input)
         .caption("💾 Saving…")
-        .reply_parameters(teloxide::types::ReplyParameters::new(job.message))
+        .reply_parameters(reply_params(job.message))
         .await?;
     let voice = sent.voice().context("Telegram didn't return a voice")?;
 
@@ -198,6 +256,8 @@ async fn run(bot: &Bot, state: &AppState, job: &Job, status: &mut Status) -> Res
             return Err(e);
         }
     };
+    // The heavy part is done: let the next queued job start now.
+    drop(permit);
 
     // 6. Final caption on the voice itself; the status message is no longer needed.
     //    The sound is already saved, so from here on failures are only logged:
@@ -242,6 +302,14 @@ async fn save(
     let cfg = &state.cfg;
     let _guard = state.save_lock.lock().await;
 
+    // Under the lock, so no other job can save the same file between this
+    // check and our insert. Checked before touching the disk: the file name
+    // comes from source_unique_id, so a duplicate would overwrite the first
+    // sound's original.
+    if let Some(existing) = db::find_by_unique_id(&state.pool, &job.source_unique_id).await? {
+        return Err(already_saved(&existing));
+    }
+
     let used = db::total_bytes(&state.pool).await?;
     if !storage::fits(used, original_bytes, cfg.storage_limit_bytes) {
         return Err(user_err(
@@ -268,24 +336,129 @@ async fn save(
     match db::insert(&state.pool, &new).await {
         Ok(id) => Ok((id, used)),
         Err(e) => {
+            // Safe: the check above proved no saved sound owns this file name.
             let _ = tokio::fs::remove_file(&dest).await;
-            // Same file sent twice at the same time: the UNIQUE constraint caught it.
-            if let Some(existing) =
-                db::find_by_unique_id(&state.pool, &job.source_unique_id).await?
-            {
-                return Err(user_err(format!(
-                    "Already saved as sound #{}: {}",
-                    existing.id, existing.title
-                )));
-            }
             Err(e)
         }
     }
 }
 
+fn already_saved(existing: &db::Sound) -> anyhow::Error {
+    user_err(format!(
+        "Already saved as sound #{}: {}",
+        existing.id, existing.title
+    ))
+}
+
+/// Status text while waiting for a free processing slot.
+pub fn queued_text(waiting_ahead: usize) -> String {
+    match waiting_ahead {
+        0 => "⏳ Waiting for a free slot, you're next…".to_string(),
+        1 => "⏳ Queued: 1 file ahead of yours…".to_string(),
+        n => format!("⏳ Queued: {n} files ahead of yours…"),
+    }
+}
+
 async fn download(bot: &Bot, file_id: &FileId, dest: &Path) -> Result<()> {
-    let file = bot.get_file(file_id.clone()).await?;
+    // Telegram refuses getFile for files over 20 MB. Usually the handler catches
+    // that from the size, but Telegram doesn't always tell us the size.
+    let file = bot.get_file(file_id.clone()).await.map_err(|e| {
+        log::info!("getFile failed: {e}");
+        user_err("Telegram won't let me download that file (bots can only get files up to 20 MB).")
+    })?;
     let mut out = tokio::fs::File::create(dest).await?;
     bot.download_file(&file.path, &mut out).await?;
+    // teloxide only calls write_all; tokio's File writes in the background, so
+    // flush before ffprobe reads it or it may see a truncated file.
+    out.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn users_get_at_most_max_slots() {
+        let q = Queue::new(2);
+        let me = UserId(1);
+        let slots: Vec<_> = (0..MAX_JOBS_PER_USER)
+            .map(|_| q.try_reserve(me).unwrap())
+            .collect();
+        assert!(q.try_reserve(me).is_none(), "one over the limit");
+        assert_eq!(q.in_flight(me), MAX_JOBS_PER_USER);
+        drop(slots);
+        assert_eq!(q.in_flight(me), 0);
+        assert!(
+            q.try_reserve(me).is_some(),
+            "slots come back after finishing"
+        );
+    }
+
+    #[test]
+    fn users_have_independent_limits() {
+        let q = Queue::new(2);
+        let _mine: Vec<_> = (0..MAX_JOBS_PER_USER)
+            .map(|_| q.try_reserve(UserId(1)).unwrap())
+            .collect();
+        assert!(q.try_reserve(UserId(1)).is_none());
+        assert!(
+            q.try_reserve(UserId(2)).is_some(),
+            "someone else isn't blocked"
+        );
+    }
+
+    #[test]
+    fn dropping_one_slot_frees_exactly_one() {
+        let q = Queue::new(2);
+        let a = q.try_reserve(UserId(1)).unwrap();
+        let _b = q.try_reserve(UserId(1)).unwrap();
+        drop(a);
+        assert_eq!(q.in_flight(UserId(1)), 1);
+    }
+
+    #[test]
+    fn slot_is_freed_even_if_the_job_panics() {
+        let q = Queue::new(2);
+        let q2 = q.clone();
+        let result = std::thread::spawn(move || {
+            let _slot = q2.try_reserve(UserId(1)).unwrap();
+            panic!("job blew up");
+        })
+        .join();
+        assert!(result.is_err());
+        assert_eq!(q.in_flight(UserId(1)), 0);
+    }
+
+    #[test]
+    fn slots_work_across_threads() {
+        let q = Queue::new(2);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let q = q.clone();
+                std::thread::spawn(move || q.try_reserve(UserId(i % 2)).is_some())
+            })
+            .collect();
+        // Slots are dropped inside each thread right away, so every reserve succeeds.
+        assert!(handles.into_iter().all(|h| h.join().unwrap()));
+        assert_eq!(q.in_flight(UserId(0)), 0);
+    }
+
+    #[test]
+    fn queue_text_counts() {
+        assert!(queued_text(0).contains("next"));
+        assert!(queued_text(1).contains("1 file ahead"));
+        assert!(queued_text(5).contains("5 files ahead"));
+    }
+
+    #[test]
+    fn user_errors_are_recognisable_and_others_are_not() {
+        let e = user_err("too long");
+        assert_eq!(
+            e.downcast_ref::<UserError>().unwrap().to_string(),
+            "too long"
+        );
+        let internal = anyhow::anyhow!("disk on fire");
+        assert!(internal.downcast_ref::<UserError>().is_none());
+    }
 }

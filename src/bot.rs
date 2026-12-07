@@ -7,7 +7,6 @@
 
 use teloxide::{
     prelude::*,
-    sugar::request::RequestReplyExt,
     types::{FileId, InlineQueryResult, InlineQueryResultCachedVoice, InputFile, Me},
 };
 
@@ -15,7 +14,8 @@ use crate::{
     AppState,
     commands::Command,
     db,
-    jobs::{self, Job},
+    jobs::{self, Job, MAX_JOBS_PER_USER},
+    status::reply_params,
     storage,
     text::{self, parse_labels},
 };
@@ -80,7 +80,7 @@ pub async fn on_command(
         }
     };
     bot.send_message(msg.chat.id, reply)
-        .reply_to(msg.id)
+        .reply_parameters(reply_params(msg.id))
         .await?;
     Ok(())
 }
@@ -95,7 +95,7 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
     if let Some(media) = media_of(&msg) {
         if let Err(why) = precheck(&media, state.cfg.max_clip_seconds) {
             bot.send_message(msg.chat.id, format!("❌ {why}"))
-                .reply_to(msg.id)
+                .reply_parameters(reply_params(msg.id))
                 .await?;
             return Ok(());
         }
@@ -109,10 +109,19 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
                 "This one is already saved as sound #{}: {}",
                 existing.id, existing.title
             ))
-            .reply_to(msg.id)
+            .reply_parameters(reply_params(msg.id))
             .await?;
             return Ok(());
         }
+        let Some(slot) = state.queue.try_reserve(user) else {
+            bot.send_message(
+                msg.chat.id,
+                format!("⏳ You already have {MAX_JOBS_PER_USER} files processing. Send this one again when they're done."),
+            )
+            .reply_parameters(reply_params(msg.id))
+            .await?;
+            return Ok(());
+        };
         let labels = msg.caption().and_then(parse_labels);
         jobs::spawn(
             bot,
@@ -127,6 +136,7 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
                 labels,
                 fallback_title: media.fallback_title,
             },
+            slot,
         );
         return Ok(());
     }
@@ -141,7 +151,7 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
         if let (true, Some(id)) = (from_us, id) {
             let reply = rename(&state, user, id, new_text).await?;
             bot.send_message(msg.chat.id, reply)
-                .reply_to(msg.id)
+                .reply_parameters(reply_params(msg.id))
                 .await?;
             return Ok(());
         }
@@ -152,7 +162,7 @@ pub async fn on_message(bot: Bot, msg: Message, me: Me, state: AppState) -> Hand
         msg.chat.id,
         "Send me a voice message, audio file or video to add a sound. /help for more.",
     )
-    .reply_to(msg.id)
+    .reply_parameters(reply_params(msg.id))
     .await?;
     Ok(())
 }
