@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="0 0 640 640">
+  <!-- Solid background (Telegram crops avatars to a circle; everything important sits inside r=300) -->
+  <rect width="640" height="640" fill="#FFC93C"/>
+  <!-- Sound waves radiating from the laughing speaker -->
+  <g fill="none" stroke="#FF5A5F" stroke-width="26" stroke-linecap="round">
+    <path d="M112 255 A 230 230 0 0 0 112 405"/>
+    <path d="M528 255 A 230 230 0 0 1 528 405"/>
+    <path d="M72 215 A 270 270 0 0 0 72 445" stroke="#FF8A5C"/>
+    <path d="M568 215 A 270 270 0 0 1 568 445" stroke="#FF8A5C"/>
+  </g>
+  <!-- Speaker body -->
+  <circle cx="320" cy="320" r="190" fill="#5B2A86"/>
+  <!-- Laughing eyes: > < -->
+  <g fill="none" stroke="#FFFFFF" stroke-width="22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M205 270 L255 297 L205 324"/>
+    <path d="M435 270 L385 297 L435 324"/>
+  </g>
+  <!-- Big open mouth -->
+  <path d="M215 365 H425 A105 105 0 0 1 215 365 Z" fill="#1E0B33"/>
+  <!-- Tongue -->
+  <ellipse cx="320" cy="458" rx="52" ry="30" fill="#FF7A9C"/>
+  <!-- Cheeks -->
+  <circle cx="180" cy="350" r="22" fill="#FF7A9C" opacity="0.8"/>
+  <circle cx="460" cy="350" r="22" fill="#FF7A9C" opacity="0.8"/>
+  <!-- Waveform bars (the "laugh") -->
+  <g fill="#FFFFFF">
+    <rect x="256" y="388" width="20" height="30" rx="10"/>
+    <rect x="288" y="380" width="20" height="46" rx="10"/>
+    <rect x="320" y="388" width="20" height="30" rx="10"/>
+    <rect x="352" y="380" width="20" height="46" rx="10"/>
+  </g>
+</svg>
