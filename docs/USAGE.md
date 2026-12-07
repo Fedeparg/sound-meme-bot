@@ -1,0 +1,140 @@
+# Using the bot
+
+Everything the bot can do, with the exact syntax. The short version is in the
+[README](../README.md); `/help` in the bot shows the essentials too.
+
+- [Add a sound](#add-a-sound)
+- [Find and send a sound](#find-and-send-a-sound)
+- [Manage your sounds](#manage-your-sounds)
+- [Keep only part of an upload](#keep-only-part-of-an-upload)
+- [Add a sound from YouTube](#add-a-sound-from-youtube)
+- [Limits and duplicates](#limits-and-duplicates)
+- [A note for whoever runs the bot](#a-note-for-whoever-runs-the-bot)
+
+## Add a sound
+
+Send the bot, in a private chat, a **voice message, audio file, video, round
+video message or file**. Put the title and `#tags` in the caption:
+
+```
+bruh moment #bruh #classic
+```
+
+- The title is everything that isn't a tag, up to 64 characters.
+- With only tags (`#wow #epic`), the tags become the title (`wow epic`).
+- With no caption, the bot uses the song title or the file name. A voice
+  message has neither, so it's saved as `untitled`: rename it afterwards.
+- The bot answers with a status message that it keeps updated, then
+  **"✅ Saved as sound #12"**. Reply to that message with a new title and tags
+  to rename the sound.
+
+## Find and send a sound
+
+In **any** chat, type the bot's username and a few words:
+
+```
+@yourbot bruh
+```
+
+Tap a result and it's sent as a voice message, as if you'd recorded it.
+
+- Every word must match, in the title or the tags, in any order.
+- Case and accents don't matter: `cancion` finds `Canción`.
+- Newest sounds come first. Scroll the results to load more (50 at a time).
+- An empty query shows the newest sounds.
+
+## Manage your sounds
+
+| Command | What it does |
+|---|---|
+| `/mine` | Lists the sounds you added, with their numbers |
+| `/rename 12 new title #tags` | Renames sound 12 |
+| `/delete 12` | Deletes sound 12 |
+| `/storage` | Shows how much of the storage budget is used |
+| `/help` | Shows the how-to |
+
+The library is shared: anyone can add sounds and everyone can use them. You
+can rename or delete **only your own** sounds. Whoever runs the bot can set an
+admin (`ADMIN_ID`) who can manage all of them.
+
+## Keep only part of an upload
+
+Voice notes, audio files and videos can be trimmed. Put a start time, an
+optional end time, then the title and `#tags`:
+
+```
+0:05 0:12 bruh moment #bruh     → keeps 0:05 to 0:12
+0:05 bruh                       → keeps 20 s from 0:05
+bruh                            → keeps the whole file
+```
+
+- **Times** can be `83`, `1:23` or `1:02:03`, with optional decimals
+  (`1:23.5`). After a colon, minutes and seconds take two digits and stay below
+  60, so `1:5` is rejected instead of guessed. `1:23-1:30`, `1:23 - 1:30` and
+  `1:23 to 1:30` all work.
+- **Forwarded voice notes:** Telegram can't add a caption when you forward. So
+  forward the voice note to the bot, then **reply to it** with
+  `0:05 0:12 bruh #bruh` (or just a title).
+- **Too long?** A file over the limit with no times gets a hint to reply with
+  the part you want. With times, only the kept part must fit, so a 3-minute
+  recording is fine if you keep 12 s of it.
+- **Past the end:** an end time after the end of the file is clamped. A start
+  time after it is an error.
+
+**When does a leading number count as a time?** A title can start with a
+number, so the rule is:
+
+| Text | Meaning |
+|---|---|
+| `0:05 bruh`, `1:02:03 x`, `0:05-0:12 x` | times (a colon or an `a-b` range always counts) |
+| `5`, `12.5` (nothing else) | start time |
+| `5 12 bruh`, `5 0:12 x`, `5 - 12 x` | start and end |
+| `300 spartans #epic`, `5 minutes of silence`, `3.5 stars` | titles: a plain number followed by a word is not a time |
+| `1:5 title` | an error: a malformed colon time is never quietly read as a title |
+
+Two traps: a lone number such as `1917` is a start time. And after a start, the
+next number is read as the end, so `0:05 300 spartans` means 0:05 to 5:00, which
+is too long. Write `0:05 0:12 300 spartans` instead.
+
+## Add a sound from YouTube
+
+Send the bot the link, a start time, and optionally an end time, title and
+`#tags`:
+
+```
+youtu.be/ID 1:23                          → 20 s from 1:23
+youtu.be/ID 1:23 1:30 bruh moment #bruh   → just 1:23 to 1:30
+youtu.be/ID?t=83                          → uses the link's own timestamp
+```
+
+- **Times** work as in [trimming](#keep-only-part-of-an-upload).
+- **No end time:** the clip is 20 s long, or shorter if the video ends first.
+- **Start in the link:** `?t=83`, `?t=1m23s`, `&start=83` and `#t=83` work. A
+  time typed after the link wins over the link's own.
+- **Links:** `youtu.be`, `youtube.com/watch`, `/shorts/`, `/embed/`, `/live/`,
+  `m.` and `music.` hosts, with or without `https://`. Playlist parameters are
+  ignored: it's always one video.
+- **No title?** The video's own title is used.
+- When a link can't be used, the bot replies with this same how-to.
+
+## Limits and duplicates
+
+- **Length:** clips can be up to 20 s (the operator can change this with
+  `MAX_CLIP_SECONDS`). The real length is checked again after downloading.
+- **File size:** Telegram lets bots download files up to 20 MB.
+- **Queue:** a couple of files are processed at once and the rest wait their
+  turn, with a live status message. Each person can have 3 files processing at
+  a time.
+- **Storage budget:** the bot refuses new sounds once its storage is full.
+- **Duplicates:** the same file is saved once; sending it again points you to
+  the existing sound. Different slices of one voice note are different sounds,
+  and the same YouTube video with the same start and end is one sound.
+
+## A note for whoever runs the bot
+
+Anyone who can message the bot can make it fetch audio from YouTube, so the
+**operator is responsible** for what the bot stores and shares. Short clips
+suit memes, but that isn't a licence, and YouTube's terms restrict
+downloading. Keep the bot for people you trust, use `/delete` (or an admin) to
+remove anything that shouldn't be there, and don't make it public if that
+worries you.
