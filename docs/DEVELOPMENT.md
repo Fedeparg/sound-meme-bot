@@ -19,7 +19,7 @@ see [USAGE.md](USAGE.md); for production see [DEPLOY.md](DEPLOY.md).
 you ──file──▶ handler ──spawn──▶ background job (max MAX_JOBS at once, rest queue)
                 │                  ⬇️ download from Telegram (or yt-dlp for YouTube)
                 │                  🎛️ ffprobe + keep original audio (copy, or FLAC for WAV)
-                │                  🔎 fingerprint it, compare with every saved sound
+                │                  🔎 fingerprint it, look it up in the index
                 │                       similar? → show both, ask "Keep mine / Discard"
                 │                  🎛️ ffmpeg → OGG/Opus voice
                 │                  📤 send as voice → Telegram file_id
@@ -93,7 +93,7 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 | `src/youtube.rs` | YouTube message parsing + yt-dlp download |
 | `src/db.rs` + `migrations/` | SQLite (sqlx), search |
 | `src/fingerprint.rs` | Acoustic fingerprints: decode, spectrogram, peaks, landmarks, compare |
-| `src/similar.rs` + `migrations/0003_similar_audio.sql` | Fingerprint storage, the scan, sounds waiting for a decision, backfill |
+| `src/similar.rs` + `migrations/0003_similar_audio.sql` | Fingerprint storage, the inverted index and search, sounds waiting for a decision, backfill |
 | `src/offer.rs` | The Telegram side: show similar sounds, Keep/Discard buttons, expiry, background tasks |
 | `src/fake_telegram.rs` | Test-only fake Telegram server (see [Tests](#tests-and-how-rust-does-them)) |
 | `src/text.rs` | Caption parsing, accent-insensitive search text |
@@ -238,17 +238,18 @@ no model, no training data, no GPU.
 | Option | How it works | For 1-5 s meme clips |
 |---|---|---|
 | **Chromaprint / AcoustID** (`fpcalc`) | Folds the spectrum into 12 pitch classes ("chroma") every 124 ms and compares the bit patterns | Built for songs, so it keys on melody and harmony, not on the timbre of a voice or an effect; AcoustID's own guidance is to fingerprint tens of seconds. It needs `fpcalc` (a C library) in the distroless image. Not measured here (not installed), judged a poor fit |
-| **Landmark hashes** (Shazam-style, **chosen**) | Keep only the loudest spectral peaks, hash pairs of peaks, compare the hashes that agree on one time offset | Designed to find short fragments inside noisy audio, so it also handles an excerpt of a longer clip. Pure Rust (about 460 lines plus its tests), no new dependency. Weak spot: sounds with almost no stable peaks (a bass boom, an explosion) |
-| **Learned embedding** (CLAP, VGGish...) | A neural network turns a clip into a vector of a few hundred numbers; compare by cosine similarity | Great at "sounds like a dog bark", which is not what we want: two different dog barks would be flagged. Needs a model file of tens to hundreds of MB and an inference runtime. Not measured here; expect far more CPU per clip than the 17 ms below |
+| **Landmark hashes** (Shazam-style, **chosen**) | Keep only the loudest spectral peaks, hash pairs of peaks, compare the hashes that agree on one time offset | Designed to find short fragments inside noisy audio, so it also handles an excerpt of a longer clip. Pure Rust (about 450 lines plus its tests); one small dependency for the FFT (`realfft`). Weak spot: sounds with almost no stable peaks (a bass boom, an explosion) |
+| **Learned embedding** (CLAP, VGGish...) | A neural network turns a clip into a vector of a few hundred numbers; compare by cosine similarity | Great at "sounds like a dog bark", which is not what we want: two different dog barks would be flagged. Needs a model file of tens to hundreds of MB and an inference runtime. Not measured here; expect far more CPU per clip than the ~10-35 ms of the landmarks (see [PERFORMANCE.md](PERFORMANCE.md#similar-sound-check-measured-in-docker-not-on-the-mac)) |
 
 ### How a fingerprint is computed (`src/fingerprint.rs`)
 
-1. ffmpeg decodes the stored original to mono 8 kHz samples (the same ffmpeg
-   as everywhere else; `-protocol_whitelist file`, a 60 s timeout, at most 120 s
-   of audio).
-2. A 64 ms Hann window slides along the audio in 16 ms steps; an FFT of each
-   window gives the loudness of 256 frequencies (0-4 kHz). The FFT is a 40-line
-   radix-2 implementation checked against the textbook formula in the tests.
+1. ffmpeg gives mono 8 kHz samples. For a new sound they are a third output of
+   the job's own ffmpeg run (no extra process; if that fails the run is repeated
+   without it). The backfill decodes the stored original instead
+   (`-protocol_whitelist file`, a 60 s timeout, at most 120 s of audio).
+2. A 64 ms Hann window slides along the audio in 16 ms steps; a real-input FFT
+   (`realfft`, one plan reused for every window) gives the loudness of 256
+   frequencies (0-4 kHz). A test checks the result against the textbook formula.
 3. A point is a *peak* if it is the loudest within about ±125 Hz and ±100 ms
    and within 50 dB of the clip's loudest point (so the volume does not
    matter). At most 40 per second, strongest first.
@@ -303,25 +304,42 @@ which inflates the clip's size without adding evidence.
 
 ### Storing and matching (`src/similar.rs`)
 
-- **Table** `fingerprints(sound_id PRIMARY KEY REFERENCES sounds ON DELETE CASCADE,
-  version, landmarks BLOB)`: one blob of 8-byte landmarks per sound (about 2.2
-  KB on average). Deleting a sound deletes its fingerprint. `version` is
-  `fingerprint::VERSION`: bump it when any constant changes and the backfill
-  recomputes the old rows. An empty blob means "nothing to fingerprint" and is
-  never matched or retried.
-- **Matching is a brute-force scan**: every blob is read (batches of 1000 by
-  `sound_id`) and compared, on a blocking thread so the bot keeps answering
-  others. The sound row and its fingerprint are inserted in one transaction.
-- **Why no index?** Measured in the 512 MB / 2 CPU container, with a fake
-  library built from real fingerprints (see the table below), a scan of 10,000
-  sounds takes about 50 ms and about 11 MB. An inverted index (hash -> sounds)
-  answers in 0.1 ms but needs 0.75 s and 176 MB to build at 10,000 sounds and
-  has to be kept in step on every save and delete. A check happens once per new
-  sound, next to seconds of upload time, so 50 ms is not worth 15x the memory.
-  Time grows linearly with the library (about 5 µs per sound), so the scan
-  would take about half a second at 100,000 sounds (extrapolated, not
-  measured); that is where an in-memory cache (5.6 ms per 10,000 sounds,
-  measured) or an index would be worth adding.
+**A fingerprint is computed once** (when the sound is saved, or by the startup
+backfill for older ones) and stored; it is never recomputed unless
+`fingerprint::VERSION` changes. Checking a new clip only reads stored data.
+
+- **Tables.** `fingerprints(sound_id, version, landmarks BLOB)` holds each
+  sound's landmarks as 8-byte integers (the source of truth; an empty blob
+  means "nothing to fingerprint" and is never matched or retried).
+  `landmark_index(hash, sound_id, frame)`, `WITHOUT ROWID`, primary key
+  `(hash, sound_id, frame)`, holds the same landmarks one per row, ordered by
+  hash: an **inverted index**. A second index on `sound_id` lets a delete or a
+  re-fingerprint find a sound's rows without scanning everything. Both tables
+  are written in one transaction with the sound, and both go when the sound
+  does (`ON DELETE CASCADE`). Cost: 8 bytes per landmark in the blob, about 30
+  in the index (a 3 s clip: 3.9 KB + 14.5 KB).
+- **Matching.** (1) Look up the new clip's distinct hashes in the index in one
+  query (`WHERE hash IN (SELECT value FROM json_each(?))`, a few hundred b-tree
+  lookups). (2) Every returned row votes for a time offset; per saved sound the
+  biggest group of votes within the same +-1 frame `compare` allows is its
+  score, and only sounds with at least `MIN_ALIGNED` votes continue. That score
+  never underestimates `compare`'s (it skips the "too many pairs" rule), so a
+  sound `compare` would accept is not missed. (3) The few candidates (at most
+  200) are compared exactly, from their blobs, and the best three are shown. The
+  index only picks candidates; the decision is always `compare`'s.
+- **Fallback.** If a clip's hashes return more than 2 rows per saved sound (a
+  library full of near-copies), the index is slower than a scan, so the check
+  runs the scan instead: same answer, bounded cost. The scan
+  (`find_similar_ids_scan`, every blob in batches of 1000 on a blocking
+  thread) is also the reference the tests compare the index against.
+- **Why an index now.** The first version scanned every blob: simple, and 4.7
+  ms at 1,000 sounds, but linear: 64 ms and 84 ms of CPU at 10,000. With the
+  index the same check takes 1.9 ms and 2.5 ms of CPU, at the price of about 4x
+  the disk (blob 29 MB, index 82 MB at 10,000 sounds) and 1-3 ms more per save.
+  The numbers, the break-even and the bad case are in
+  [PERFORMANCE.md](PERFORMANCE.md#similar-sound-check-measured-in-docker-not-on-the-mac).
+  An in-memory copy of every fingerprint was measured too (13 ms at 10,000
+  sounds, 53 MB of RAM) and not built.
 - **Race, accepted:** two near-identical sounds sent at the same moment both
   pass the check (each runs before the other is saved). Both are saved; the
   next one will be asked about. An admin dropping a whole folder of similar
@@ -370,14 +388,18 @@ summary at the end (`RUST_LOG=info`).
 `examples/fingerprint_perf.rs` reuses the bot's own modules (like
 `examples/perf.rs`). `examples/fingerprint_perf.Dockerfile` builds it with the
 same ffmpeg and distroless base as the bot, so it can run under the compose
-limits:
+limits. The results are in
+[PERFORMANCE.md](PERFORMANCE.md#similar-sound-check-measured-in-docker-not-on-the-mac).
 
 ```bash
 docker build -f examples/fingerprint_perf.Dockerfile -t fingerprint-perf .
 run="docker run --rm --memory 512m --memory-swap 512m --cpus 2 -v $PWD/clips:/clips:ro -v fp-perf-data:/data fingerprint-perf"
-$run clip /clips/3s.mka 30                      # one clip: ffmpeg + fingerprint
-$run seed /data/lib.db 10000 /clips/lib         # a fake library of 10,000 sounds
-$run search /data/lib.db /clips/query.mka 20 scan   # the bot's own scan (also: db, mem, index)
+$run stages /clips/3s.mka 60                    # time per stage: decode, FFT, max filter, peaks, hashing
+$run clip /clips/3s.mka 60                      # ffmpeg decode + fingerprint, CPU and peak memory
+$run job /clips/3s.mka 40                       # one upload's media work: separate decode vs the samples output
+$run seed /data/lib.db 10000 /clips/lib         # a fake library of 10,000 sounds (SEED_MODE=shift: near-copies)
+$run search /data/lib.db /clips/query.mka 20 index   # one check (also: scan, mem)
+$run writes /data/lib.db /clips/lib             # save/delete cost and table sizes
 $run backfill /clips/lib 1000                   # fingerprint 1,000 stored sounds from disk
 docker volume rm fp-perf-data; docker image rm fingerprint-perf
 ```
@@ -385,41 +407,11 @@ docker volume rm fp-perf-data; docker image rm fingerprint-perf
 `seed` builds the fake library from the real fingerprints of the clips in the
 folder, scrambled (a random mask on the low bits of each hash, a random time
 shift), so landmark counts and hash spread are realistic but nothing matches.
-`lab <dir>` is the calibration run described above (a directory of
-`<name>.wav` and `<name>__<variant>.<ext>` files).
-
-Measured on Docker Desktop (arm64, 10 cores, so one Mac core is faster than the
-NAS's CPU; compare the *ratios*, and expect several times more wall time on
-a slow CPU), `--memory 512m --memory-swap 512m --cpus 2`, release build. Speech clips; ffmpeg 8.0
-static (the bot's):
-
-| Clip | ffmpeg decode | fingerprint | CPU total (bot + ffmpeg) | landmarks |
-|---|---|---|---|---|
-| 1 s | 7.8 ms | 0.8 ms | 10.5 ms | 174 |
-| 3 s | 9.0 ms | 2.4 ms | 16.9 ms | 485 |
-| 5 s | 9.9 ms | 3.8 ms | 22.5 ms | 811 |
-| 10 s | 12.5 ms | 7.5 ms | 36.0 ms | 1,674 |
-| 20 s (the limit) | 18.0 ms | 15.2 ms | 65.7 ms | 3,752 |
-
-Peak memory for one clip: ffmpeg 37 MB (the same for every length), the bot's
-own share a few MB of buffers (a 20 s clip is 640 KB of samples and a few MB
-of spectrogram).
-
-| Saved sounds | Scan time (bot's code path, median) | CPU | Blobs | Inverted index: query / build / memory |
-|---|---|---|---|---|
-| 100 | 0.5 ms | 0.7 ms | 0.2 MB | 0.09 ms / 3 ms / 9 MB |
-| 1,000 | 4.7 ms | 6.8 ms | 2.1 MB | 0.09 ms / 56 ms / 48 MB |
-| 10,000 | 51.8 ms | 70 ms | 21 MB (DB 30 MB) | 0.10 ms / 750 ms / 176 MB |
-
-The scan's extra memory is one batch of 1000 blobs (about 2 MB), so the
-process stays near its idle size (11 MB at 10,000). Holding every fingerprint
-decoded in memory instead would make the scan 5.6 ms at 10,000 sounds for
-about 22 MB.
-
-Backfill (one sound at a time, `Semaphore(1)`): about **10 ms wall and 13 ms
-CPU per 1-3 s sound** (1,000 sounds in 9.8 s; 10,000 would take about
-100 s), **37 ms wall and 67 ms CPU per 20 s sound** (10,000 would take about
-6 minutes). It uses at most one CPU's worth.
+`SEED_MODE=shift` skips the mask, so every hash repeats in many sounds: the
+index's worst case. `lab <dir>` is the calibration run described above (a
+directory of `<name>.wav` and `<name>__<variant>.<ext>` files). Measure in
+Docker, not on a Mac: one loop was 3x faster natively and 2x slower in the
+container.
 
 ## Tests (and how Rust does them)
 

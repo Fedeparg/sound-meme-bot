@@ -31,6 +31,128 @@ cargo run --release --example perf -- media  <dir with audio files> 15   # PERF_
 - **One ffmpeg run for original + voice** (`media::extract_original_and_voice`). Each process start costs about 30 ms of CPU. The voice used to be converted from the stored original in a third process. Voice notes resent by `file_id` still run only the single-output extraction. Side effect: a job that turns out to exceed the storage budget now converts the voice before the budget check; that is rare and cheap.
 - **Release profile**: back to Rust's defaults (no LTO), only `strip = true`. LTO plus one codegen unit shrank the binary by 2.5 MB but made builds about 3x slower (below). `opt-level = "s"` gives 6.2 MB but scans were about 10% slower. The Docker image is dominated by the static ffmpeg, so the binary size is a minor concern.
 
+## Similar-sound check (measured in Docker, not on the Mac)
+
+Everything above is native macOS. This section was measured **inside Docker with
+the production limits** (`--memory 512m --memory-swap 512m --cpus 2`), on the
+same M-series Mac (arm64 Linux VM, so absolute times on the NAS will be higher;
+the ratios are what carry over). Release build, the bot's own static ffmpeg 8.0,
+speech clips, medians. "Before" is the first working version of the feature
+(image built from that commit), "after" the final code, both through the same
+harness (`examples/fingerprint_perf.rs`, see "Profiling the similarity check" in
+`DEVELOPMENT.md`; synthetic libraries, nothing on the real data).
+
+A fingerprint is computed **once**, when the sound is saved (or by the startup
+backfill), and stored in SQLite. Checking a new clip later only reads stored
+fingerprints.
+
+### Extracting a fingerprint
+
+Where the time went (3 s clip, before): ffmpeg decode 8.9 ms (a whole extra
+process), window + FFT 0.95 ms, neighbourhood max 1.10 ms, peak selection
+0.05 ms, pairing + hashing 0.01 ms.
+
+| Clip | Fingerprint compute, before | after | of which FFT before -> after | max filter before -> after |
+|---|---|---|---|---|
+| 1 s | 0.66 ms | 0.38 ms | 0.32 -> 0.23 | 0.33 -> 0.15 |
+| 3 s | 2.08 ms | 1.21 ms | 0.95 -> 0.65 | 1.10 -> 0.49 |
+| 5 s | 3.60 ms | 1.96 ms | 1.58 -> 1.04 | 1.86 -> 0.82 |
+| 10 s | 7.10 ms | 3.91 ms | 3.13 -> 2.07 | 3.71 -> 1.62 |
+| 20 s (limit) | 14.69 ms | 8.19 ms | 6.33 -> 4.10 | 7.45 -> 3.19 |
+
+The decode is the biggest piece, so the main change is not computing faster but
+**not starting a second ffmpeg**: the job's own ffmpeg run (which already
+writes the original and the voice) gets a third output, raw 8 kHz samples. One
+upload, CPU of the bot plus ffmpeg, wall time of the whole media step:
+
+| Clip | Separate decode: wall / CPU | Third output, one run: wall / CPU |
+|---|---|---|
+| 3 s | 33.6 ms / 47.7 ms | 25.2 ms / 37.2 ms (-25% / -22%) |
+| 10 s | 76.8 ms / 120.1 ms | 67.9 ms / 104.2 ms (-12% / -13%) |
+| 20 s | 149.1 ms / 238.2 ms | 136.0 ms / 217.7 ms (-9% / -9%) |
+
+(Both columns use the new fingerprint code, so this isolates the ffmpeg
+change.) Peak memory is unchanged: ffmpeg 37 MB -> 39 MB, the bot's share 13 MB.
+If that run fails with the extra output, it is repeated without it, so the
+fingerprint can never make an otherwise good sound fail.
+
+What was tried and what stayed:
+- **realfft** (real-input FFT with a reused plan) instead of the hand-written
+  complex FFT: 1.5x faster, and 50 lines of code deleted. It adds one
+  dependency (`realfft`, pure Rust, with `rustfft`).
+- **Neighbourhood max filter**: van Herk along frequency, a fixed-block loop
+  along time: 2.3x faster, identical output (tests compare with the plain scan).
+  A first version (plain slice loops) was 3x faster on the Mac but **2x slower in
+  the container**, because the compiler vectorized it only on the Mac target.
+  Hence the rule of measuring in Docker.
+- Peak selection and pairing/hashing are under 0.1 ms for a 3 s clip: left alone.
+- **Backfill**: 10.3 ms -> 11.6 ms per sound (1,000 sounds, 1-3 s), because
+  every backfilled sound now also writes its index rows (+1.2 ms); the decode
+  (11.5 ms of ffmpeg CPU) dominates it either way.
+
+### Comparing a new clip with the library
+
+Three ways to find the saved sounds that resemble a new clip, one query clip
+that matches one saved sound (a second query gave the same picture):
+
+| Saved sounds | **Index in SQLite** (shipped) | Scan every blob (the first version) | Scan with everything decoded in memory |
+|---|---|---|---|
+| 100 | 0.65 ms | 0.60 ms | 0.13 ms |
+| 1,000 | 0.81 ms | 6.70 ms | 1.31 ms |
+| 10,000 | **1.88 ms** | 64.0 ms | 12.9 ms |
+| 10,000, CPU of the check | 2.5 ms | 84 ms | 16 ms |
+| 10,000, peak memory of the process | 8 MB | 12 MB | 53 MB |
+
+The index looks up only the new clip's hashes (a few hundred b-tree lookups,
+`EXPLAIN QUERY PLAN` confirms `SEARCH ... USING PRIMARY KEY (hash=?)`), counts
+per saved sound how many agree on one time offset, and compares the few
+candidates exactly. A test checks that it returns the same sounds with the same
+scores as the scan on a library where unrelated sounds share many hashes.
+
+What it costs (flat hash spread, the realistic case):
+
+| Saved sounds | Save one sound (blob + index rows) | Delete one sound |
+|---|---|---|
+| 100 | 1.33 ms | 1.11 ms |
+| 1,000 | 2.52 ms | 1.49 ms |
+| 10,000 | 5.31 ms | 2.45 ms |
+
+Space at 10,000 sounds (277 landmarks on average): blobs 28.8 MB, index
+40.5 MB, and a second index on `sound_id` 41.7 MB, so the database goes from
+about 29 MB to 112 MB. Per landmark: **8 bytes** in the blob (about 10 with
+SQLite's overhead), **about 30 bytes** in the two index b-trees. One stored
+fingerprint, blob + index:
+
+| Clip | Landmarks | Blob | Index | Total |
+|---|---|---|---|---|
+| 1 s | 174 | 1.4 KB | 5.2 KB | 6.6 KB |
+| 3 s | 485 | 3.9 KB | 14.5 KB | 18 KB |
+| 20 s | 3,752 | 30 KB | 112 KB | 142 KB |
+
+The `sound_id` index is only there so that deleting or re-fingerprinting a sound
+does not scan the whole index (without it, every delete would read every row).
+
+**The index's bad case.** Its speed comes from each hash occurring in few
+saved sounds. A library made of many near-copies of the same sounds (the test
+library stores each of 19 clips about N/19 times, only shifted in time) breaks
+that: every hash occurs in hundreds of sounds and the index returns more rows
+than a scan reads blobs.
+
+| Saved sounds (each clip stored N/19 times) | Index, no fallback | Scan | Index with the fallback (shipped) |
+|---|---|---|---|
+| 1,000 | 15.2 ms | 6.9 ms | 9.7 ms |
+| 10,000 | 144 ms | 63 ms | 92 ms |
+
+So a check that would read more than 2 index rows per saved sound gives up and
+runs the scan instead: the same answer, and at worst about 1.5x the scan's
+time. Nothing like this is expected from a real library, where the same sound is
+saved once (the bot asks first), but the cost of being wrong is bounded.
+
+Not built: a sorted array of packed (hash, sound, frame) held in memory (about
+22-33 MB at 10,000 sounds, rebuilt or merged on every save; not worth it next to
+2 ms), a MinHash pre-filter (a second approximation on top of one), and
+splitting the scan over the 2 CPUs (the scan is not what is slow any more).
+
 ## Build speed (CI and deploys)
 
 Release builds on the same Mac, 10 cores. "Code-only" is what CI pays on almost
