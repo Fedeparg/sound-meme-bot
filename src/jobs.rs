@@ -26,7 +26,8 @@ use crate::{
     AppState, TgBot,
     config::Config,
     db::{self, NewSound},
-    health, media,
+    fingerprint::{self, Landmark},
+    health, media, offer, similar,
     status::{Status, reply_params},
     storage,
     text::{self, Labels},
@@ -87,6 +88,12 @@ impl Queue {
             waiting: Arc::new(AtomicUsize::new(0)),
             per_user: Arc::default(),
         }
+    }
+
+    /// The processing slots themselves, for background work (the fingerprint
+    /// backfill) that should wait its turn like any upload.
+    pub fn semaphore(&self) -> &tokio::sync::Semaphore {
+        &self.permits
     }
 
     /// Reserve one of the user's slots, or `None` if they already have `limit`
@@ -206,7 +213,9 @@ pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
             track_ytdlp(&state, &result).await;
         }
         match result {
-            Ok(id) => {
+            // Waiting for an answer: nothing was added (yet).
+            Ok(None) => {}
+            Ok(Some(id)) => {
                 let ms = started.elapsed().as_millis() as i64;
                 let added = Event::new(Kind::Added, user).sound(id).ms(ms);
                 let added = added.detail(job.source.kind());
@@ -232,7 +241,7 @@ pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
 /// Watch YouTube imports for signs that yt-dlp is outdated: alert the owner
 /// on the 3rd unrecognised yt-dlp failure in a row; any success resets it.
 /// Known failures ("private video", "too long") say nothing about yt-dlp.
-async fn track_ytdlp(state: &AppState, result: &Result<i64>) {
+async fn track_ytdlp(state: &AppState, result: &Result<Option<i64>>) {
     match result {
         Ok(_) => state.ytdlp_streak.ok(),
         Err(e) if e.downcast_ref::<youtube::YtdlpFailed>().is_some() => {
@@ -245,8 +254,9 @@ async fn track_ytdlp(state: &AppState, result: &Result<i64>) {
     }
 }
 
-/// Process one job; returns the new sound's id.
-async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> Result<i64> {
+/// Process one job. Returns the new sound's id, or `None` when the sound is
+/// waiting for its owner to say "keep" or "discard" (see offer.rs).
+async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> Result<Option<i64>> {
     let cfg = &state.cfg;
 
     // 1. Wait for a free slot. `waiting` is only for the status message.
@@ -310,21 +320,38 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
         _ => None,
     };
     let ogg = work.path().join("voice.ogg");
-    // One ffmpeg run writes the original and, when needed, the voice too:
-    // a separate run per output cost a whole extra process per job.
-    if reuse_voice_id.is_some() {
-        media::extract_original(&input, &original, &probe.audio_codec, cut).await?;
-    } else {
+    // One ffmpeg run writes the original, the voice when needed, and the raw
+    // samples the fingerprint is computed from: a separate run per output
+    // cost a whole extra process each.
+    let pcm_path = work.path().join("fingerprint.pcm");
+    if reuse_voice_id.is_none() {
         status.set("🎛️ Converting to a voice message…").await;
-        media::extract_original_and_voice(&input, &original, &ogg, &probe.audio_codec, cut).await?;
     }
+    let have_pcm = media::extract_for_job(
+        &input,
+        &original,
+        reuse_voice_id.is_none().then_some(ogg.as_path()),
+        &probe.audio_codec,
+        cut,
+        media::Pcm {
+            path: &pcm_path,
+            rate: fingerprint::SAMPLE_RATE as u32,
+        },
+    )
+    .await?;
     let original_bytes = tokio::fs::metadata(&original).await?.len();
 
-    // (Next feature: compute the acoustic fingerprint here and check for near-duplicates.)
+    // Fingerprint it and look for saved sounds that sound the same. A
+    // near-duplicate is not refused: the user sees both and chooses (below).
+    let checked = offer::check(state, &original, have_pcm.then_some(pcm_path.as_path())).await;
+    if !checked.matches.is_empty() {
+        offer::ensure_room(&state.pool, job.user).await?;
+        offer::show_existing(bot, job.chat, job.message, &checked.matches).await;
+    }
 
     // Cheap early budget check, so we don't upload something we can't keep.
     // The real check happens again under the save lock below.
-    let used = db::total_bytes(&state.pool).await?;
+    let used = used_bytes(&state.pool).await?;
     if !storage::fits(used, original_bytes, cfg.storage_limit_bytes) {
         return Err(user_err(
             "The sound library is full. Ask the bot owner to make room.",
@@ -347,6 +374,34 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
         .await?;
     let voice = sent.voice().context("Telegram didn't return a voice")?;
 
+    // Similar to something saved: park it and ask, instead of saving.
+    if let (false, Some(fp)) = (checked.matches.is_empty(), &checked.fingerprint) {
+        let labels = job.labels.clone().unwrap_or_else(|| {
+            default_labels(job.fallback_title.as_deref(), title_from_source.as_deref())
+        });
+        offer::hold_and_ask(
+            bot,
+            state,
+            &offer::Held {
+                chat: job.chat,
+                user: job.user,
+                voice_message: sent.id,
+                voice_file_id: &voice.file.id.0,
+                voice_unique_id: &voice.file.unique_id.0,
+                source_unique_id: &job.source_unique_id,
+                labels: &labels,
+                original: &original,
+                original_bytes,
+                duration_secs,
+                fingerprint: fp,
+                matches: &checked.matches,
+            },
+        )
+        .await?;
+        let _ = bot.delete_message(job.chat, status.message_id()).await;
+        return Ok(None);
+    }
+
     // 5. Save: budget check + move file + insert, under one lock so two jobs
     //    can't both squeeze into the last few MB.
     let labels = job.labels.clone().unwrap_or_else(|| {
@@ -354,12 +409,17 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
     });
     let saved = save(
         state,
-        job,
-        &original,
-        original_bytes,
-        duration_secs,
-        &labels,
-        voice,
+        &ToSave {
+            source_unique_id: &job.source_unique_id,
+            added_by: job.user.0 as i64,
+            original: &original,
+            original_bytes,
+            duration_secs,
+            labels: &labels,
+            voice_file_id: &voice.file.id.0,
+            voice_unique_id: &voice.file.unique_id.0,
+            fingerprint: checked.fingerprint.as_deref(),
+        },
     )
     .await;
     let (id, used_before) = match saved {
@@ -390,7 +450,12 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
         }
     }
 
-    let used_after = used_before + original_bytes;
+    warn_if_crossed(cfg, used_before, used_before + original_bytes).await;
+    Ok(Some(id))
+}
+
+/// Tell the owner when storage first passes the warning level.
+pub(crate) async fn warn_if_crossed(cfg: &Config, used_before: u64, used_after: u64) {
     if storage::crossed_warning(used_before, used_after, cfg.storage_warn_bytes) {
         let text = format!(
             "🔊 Sound-meme bot storage is at {} of {}.",
@@ -399,19 +464,31 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
         );
         storage::notify_owner(cfg, &text).await;
     }
-    Ok(id)
+}
+
+/// Bytes counted against the storage limit: saved originals plus audio that
+/// is waiting for its owner's answer (see offer.rs).
+async fn used_bytes(pool: &sqlx::SqlitePool) -> Result<u64> {
+    Ok(db::total_bytes(pool).await? + similar::pending_bytes(pool).await?)
+}
+
+/// Everything needed to save one sound; built from a `Job` or from a waiting
+/// sound whose owner chose "Keep mine".
+pub(crate) struct ToSave<'a> {
+    pub source_unique_id: &'a str,
+    pub added_by: i64,
+    pub original: &'a Path,
+    pub original_bytes: u64,
+    pub duration_secs: f64,
+    pub labels: &'a Labels,
+    pub voice_file_id: &'a str,
+    pub voice_unique_id: &'a str,
+    /// `None` if it could not be computed; the backfill does it later.
+    pub fingerprint: Option<&'a [Landmark]>,
 }
 
 /// Returns the new sound id and the storage used before it was added.
-async fn save(
-    state: &AppState,
-    job: &Job,
-    original: &Path,
-    original_bytes: u64,
-    duration_secs: f64,
-    labels: &Labels,
-    voice: &teloxide::types::Voice,
-) -> Result<(i64, u64)> {
+pub(crate) async fn save(state: &AppState, s: &ToSave<'_>) -> Result<(i64, u64)> {
     let cfg = &state.cfg;
     let _guard = state.save_lock.lock().await;
 
@@ -419,12 +496,12 @@ async fn save(
     // check and our insert. Checked before touching the disk: the file name
     // comes from source_unique_id, so a duplicate would overwrite the first
     // sound's original.
-    if let Some(existing) = db::find_by_unique_id(&state.pool, &job.source_unique_id).await? {
+    if let Some(existing) = db::find_by_unique_id(&state.pool, s.source_unique_id).await? {
         return Err(already_saved(&existing));
     }
 
-    let used = db::total_bytes(&state.pool).await?;
-    if !storage::fits(used, original_bytes, cfg.storage_limit_bytes) {
+    let used = used_bytes(&state.pool).await?;
+    if !storage::fits(used, s.original_bytes, cfg.storage_limit_bytes) {
         return Err(user_err(
             "The sound library is full. Ask the bot owner to make room.",
         ));
@@ -432,22 +509,34 @@ async fn save(
 
     // file_unique_id is URL-safe base64 and YouTube ids are `yt-<id>-<ms>-<ms>`
     // (letters, digits, `-`, `_`), so both are safe file names.
-    let relative = format!("originals/{}.mka", job.source_unique_id);
+    let relative = format!("originals/{}.mka", s.source_unique_id);
     let dest = cfg.data_dir.join(&relative);
     tokio::fs::create_dir_all(cfg.originals_dir()).await?;
-    tokio::fs::rename(original, &dest).await?;
+    tokio::fs::rename(s.original, &dest).await?;
 
     let new = NewSound {
-        labels: labels.clone(),
-        voice_file_id: voice.file.id.0.clone(),
-        voice_unique_id: voice.file.unique_id.0.clone(),
-        source_unique_id: job.source_unique_id.clone(),
+        labels: s.labels.clone(),
+        voice_file_id: s.voice_file_id.to_string(),
+        voice_unique_id: s.voice_unique_id.to_string(),
+        source_unique_id: s.source_unique_id.to_string(),
         original_path: relative,
-        original_bytes: original_bytes as i64,
-        duration_secs,
-        added_by: job.user.0 as i64,
+        original_bytes: s.original_bytes as i64,
+        duration_secs: s.duration_secs,
+        added_by: s.added_by,
     };
-    match db::insert(&state.pool, &new).await {
+    // The sound and its fingerprint go in together: a saved sound is never
+    // invisible to the similarity check.
+    let inserted = async {
+        let mut tx = state.pool.begin().await?;
+        let id = db::insert(&mut *tx, &new).await?;
+        if let Some(fp) = s.fingerprint {
+            similar::store_fingerprint(&mut *tx, id, fp).await?;
+        }
+        tx.commit().await?;
+        anyhow::Ok(id)
+    }
+    .await;
+    match inserted {
         Ok(id) => Ok((id, used)),
         Err(e) => {
             // Safe: the check above proved no saved sound owns this file name.
@@ -781,6 +870,274 @@ mod tests {
         // Slots are dropped inside each thread right away, so every reserve succeeds.
         assert!(handles.into_iter().all(|h| h.join().unwrap()));
         assert_eq!(q.in_flight(UserId(0)), 0);
+    }
+
+    // ---- the whole pipeline, against a fake Telegram and the real ffmpeg ----
+
+    use crate::fake_telegram::{bot_for, fake_telegram_with, state_in};
+
+    /// Make a 3 s clip in the given container with ffmpeg's expression
+    /// generator: a different pitch pattern for each `pattern`.
+    fn make_clip(path: &Path, pattern: &str) {
+        // A note with two overtones, so there are enough spectral peaks to fingerprint.
+        let expr = format!(
+            "0.25*(sin(2*PI*({pattern})*t)+0.6*sin(4*PI*({pattern})*t)+0.4*sin(6*PI*({pattern})*t))"
+        );
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!("aevalsrc='{expr}':d=3:s=44100"))
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn convert(from: &Path, to: &Path) {
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error", "-i"])
+            .arg(from)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn upload(file: &str, unique: &str, caption: &str) -> Job {
+        Job {
+            chat: ChatId(42),
+            user: UserId(42),
+            message: MessageId(1),
+            source: Source::Telegram {
+                file_id: FileId(file.to_string()),
+                is_voice: false,
+                span: None,
+            },
+            source_unique_id: unique.to_string(),
+            labels: text::parse_labels(caption),
+            fallback_title: None,
+        }
+    }
+
+    fn pcm(path: &Path) -> media::Pcm<'_> {
+        media::Pcm {
+            path,
+            rate: fingerprint::SAMPLE_RATE as u32,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_jobs_own_samples_give_the_same_fingerprint_as_decoding_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (original, ogg, raw) = (
+            dir.path().join("o.mka"),
+            dir.path().join("v.ogg"),
+            dir.path().join("fp.pcm"),
+        );
+        let (wav, mp3) = (dir.path().join("in.wav"), dir.path().join("in.mp3"));
+        make_clip(&wav, "300+150*mod(floor(t*7)*5,11)");
+        convert(&wav, &mp3);
+        // WAV: the original is the same samples, so the landmarks are identical.
+        // MP3: the stored copy sits in another container whose encoder-delay
+        // handling can shift the start by a frame or two: clearly alike (the shift is not a multiple of the 16 ms frame step), not equal.
+        for (input, exact) in [(&wav, true), (&mp3, false)] {
+            let p = media::probe(input).await.unwrap();
+            for voice in [Some(ogg.as_path()), None] {
+                let wrote = media::extract_for_job(
+                    input,
+                    &original,
+                    voice,
+                    &p.audio_codec,
+                    None,
+                    pcm(&raw),
+                )
+                .await
+                .unwrap();
+                assert!(wrote);
+                let bytes = std::fs::metadata(&raw).unwrap().len() as f64;
+                let secs = bytes / 4.0 / fingerprint::SAMPLE_RATE as f64;
+                assert!((secs - 3.0).abs() < 0.1, "3 s of samples, got {secs}");
+                let fast = fingerprint::fingerprint_pcm(&raw).await.unwrap();
+                let slow = fingerprint::fingerprint_file(&original).await.unwrap();
+                assert!(!fast.is_empty());
+                if exact {
+                    assert!(fast == slow, "same samples, same landmarks");
+                } else {
+                    let m = fingerprint::compare(&fast, &slow);
+                    assert!(m.is_similar() && m.aligned > 100, "{m:?}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_gives_samples_that_still_match_the_stored_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wav, original, raw) = (
+            dir.path().join("in.wav"),
+            dir.path().join("o.mka"),
+            dir.path().join("fp.pcm"),
+        );
+        make_clip(&wav, "300+150*mod(floor(t*7)*5,11)");
+        let cut = media::Cut {
+            start_secs: 0.5,
+            length_secs: 2.0,
+        };
+        let p = media::probe(&wav).await.unwrap();
+        assert!(
+            media::extract_for_job(&wav, &original, None, &p.audio_codec, Some(cut), pcm(&raw))
+                .await
+                .unwrap()
+        );
+        let fast = fingerprint::fingerprint_pcm(&raw).await.unwrap();
+        let slow = fingerprint::fingerprint_file(&original).await.unwrap();
+        let m = fingerprint::compare(&fast, &slow);
+        assert!(m.is_similar() && m.similarity > 0.8, "{m:?}");
+    }
+
+    #[tokio::test]
+    async fn if_the_samples_output_fails_the_job_still_gets_its_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let (wav, original) = (dir.path().join("in.wav"), dir.path().join("o.mka"));
+        make_clip(&wav, "300+150*mod(floor(t*7)*5,11)");
+        let p = media::probe(&wav).await.unwrap();
+        // The samples can't be written (no such folder): ffmpeg fails, and the
+        // job must be repeated without that output rather than lost.
+        let nowhere = dir.path().join("no-such-folder").join("fp.pcm");
+        let wrote =
+            media::extract_for_job(&wav, &original, None, &p.audio_codec, None, pcm(&nowhere))
+                .await
+                .unwrap();
+        assert!(!wrote, "told the caller there are no samples");
+        assert!(original.metadata().unwrap().len() > 0);
+        assert!(!nowhere.exists());
+        // And an input that fails either way is still an error.
+        let bad = dir.path().join("bad.wav");
+        std::fs::write(&bad, b"not audio").unwrap();
+        assert!(
+            media::extract_for_job(&bad, &original, None, "pcm_s16le", None, pcm(&nowhere))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_near_duplicate_is_offered_not_saved_and_a_new_sound_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let clips = dir.path().join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        // Same sound twice (a WAV and an MP3 of it), plus an unrelated one.
+        let pitch = "300+150*mod(floor(t*7)*5,11)";
+        make_clip(&clips.join("a.wav"), pitch);
+        convert(&clips.join("a.wav"), &clips.join("a.mp3"));
+        make_clip(&clips.join("b.wav"), "2200-110*mod(floor(t*5)*3,13)");
+        let silent = clips.join("silent.wav");
+        let out = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=d=2",
+            ])
+            .arg(&silent)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let files = ["a.wav", "a.mp3", "b.wav", "silent.wav"]
+            .iter()
+            .map(|f| (format!("audio/{f}"), std::fs::read(clips.join(f)).unwrap()))
+            .collect();
+        let fake = fake_telegram_with(&[], files).await;
+        let bot = bot_for(&fake);
+        let state = state_in(&dir.path().join("data"), "50").await;
+        let go = |file: &'static str, unique: &'static str, caption: &'static str| {
+            let (bot, state) = (bot.clone(), state.clone());
+            async move {
+                let job = upload(file, unique, caption);
+                let mut status = Status::post(
+                    bot.clone(),
+                    job.chat,
+                    job.message,
+                    state.activity.clone(),
+                    "⏳",
+                )
+                .await
+                .unwrap();
+                run(&bot, &state, &job, &mut status).await
+            }
+        };
+        let sounds = || async {
+            let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sounds")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+            n
+        };
+
+        // 1. The first sound is just saved, with a fingerprint.
+        go("a.wav", "ua", "airhorn #loud").await.unwrap();
+        assert_eq!(sounds().await, 1);
+        let (n,): (i64,) = sqlx::query_as("SELECT length(landmarks) FROM fingerprints")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert!(n >= 8 * 20, "it has landmarks ({n} bytes)");
+        assert_eq!(fake.calls_to("sendVoice").len(), 1, "just its own voice");
+
+        // 2. The same sound as an MP3: shown next to the old one, not saved.
+        go("a.mp3", "ub", "my airhorn").await.unwrap();
+        assert_eq!(sounds().await, 1, "waiting, not saved");
+        assert_eq!(
+            fake.calls_to("sendVoice").len(),
+            3,
+            "the saved one + the new one"
+        );
+        let shown = &fake.calls_to("sendVoice")[1];
+        assert!(
+            shown.contains("voice-1") && shown.contains("Already saved"),
+            "{shown}"
+        );
+        let question = fake.calls_to("editMessageCaption");
+        assert!(
+            question[1].contains("sounds a lot like") && question[1].contains("keep:1"),
+            "{question:?}"
+        );
+        assert!(state.cfg.data_dir.join("pending/ub.mka").is_file());
+        assert!(!state.cfg.data_dir.join("originals/ub.mka").exists());
+        assert_eq!(similar::pending_count(&state.pool, 42).await.unwrap(), 1);
+
+        // 3. The same MP3 sent again while it waits is refused.
+        let again = go("a.mp3", "ub", "my airhorn").await.unwrap_err();
+        assert!(
+            again.to_string().contains("already waiting")
+                || again.downcast_ref::<UserError>().is_some()
+        );
+        assert!(
+            state.cfg.data_dir.join("pending/ub.mka").is_file(),
+            "the waiting audio survives"
+        );
+
+        // 4. An unrelated sound is saved normally, and so is silence.
+        go("b.wav", "uc", "something else").await.unwrap();
+        go("silent.wav", "ud", "nothing").await.unwrap();
+        assert_eq!(sounds().await, 3);
+        let (empty,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM fingerprints WHERE length(landmarks) = 0")
+                .fetch_one(&state.pool)
+                .await
+                .unwrap();
+        assert_eq!(empty, 1, "silence is stored as an empty fingerprint");
     }
 
     fn span(start_ms: u32, end_ms: u32) -> Option<Span> {

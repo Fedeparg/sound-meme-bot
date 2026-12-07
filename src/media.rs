@@ -147,17 +147,72 @@ fn ffmpeg_input(input: &Path) -> Command {
     cmd
 }
 
+/// A third output of the same ffmpeg run: raw mono `f32` samples at `rate` Hz,
+/// the input of the fingerprint. Decoding for it costs a few milliseconds
+/// inside a run that already decodes; a separate ffmpeg process costs 30 ms
+/// of CPU just to start.
+#[derive(Clone, Copy)]
+pub struct Pcm<'a> {
+    pub path: &'a Path,
+    pub rate: u32,
+}
+
+/// Output 3: mono raw `f32le` samples (see [`Pcm`]).
+fn pcm_output(cmd: &mut Command, pcm: Pcm<'_>, cut: Option<Cut>) {
+    cut_args(cmd, cut);
+    cmd.args(["-map", "0:a:0", "-vn", "-ac", "1", "-ar"])
+        .arg(pcm.rate.to_string())
+        .args(["-f", "f32le"])
+        .arg(pcm.path);
+}
+
+/// One ffmpeg run that writes the original, the voice if a path is given, and
+/// the fingerprint samples if `pcm` is given. If the run fails *with* the
+/// samples output, it is repeated without it (the fingerprint is a courtesy
+/// and must never make an otherwise good sound fail); the answer says
+/// whether the samples were written.
+async fn extract(
+    input: &Path,
+    original: &Path,
+    voice: Option<&Path>,
+    codec: &str,
+    cut: Option<Cut>,
+    pcm: Option<Pcm<'_>>,
+) -> Result<bool> {
+    let build = |with_pcm: Option<Pcm<'_>>| {
+        let mut cmd = ffmpeg_input(input);
+        original_output(&mut cmd, original, codec, cut);
+        if let Some(voice) = voice {
+            voice_output(&mut cmd, voice, cut);
+        }
+        if let Some(pcm) = with_pcm {
+            pcm_output(&mut cmd, pcm, cut);
+        }
+        cmd
+    };
+    if pcm.is_some() {
+        match run(&mut build(pcm)).await {
+            Ok(_) => return Ok(true),
+            // Trying again would only wait another full timeout.
+            Err(e) if e.downcast_ref::<tokio::time::error::Elapsed>().is_some() => return Err(e),
+            Err(e) => log::info!("ffmpeg failed with the samples output, retrying without: {e:#}"),
+        }
+    }
+    run(&mut build(None)).await?;
+    Ok(false)
+}
+
 /// Write the first audio stream of `input` to `output` (a `.mka` path),
-/// optionally only the slice `cut`.
+/// optionally only the slice `cut`. (The bot itself uses [`extract_for_job`];
+/// this and the next are the plain forms the tests and `examples/perf.rs` use.)
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn extract_original(
     input: &Path,
     output: &Path,
     codec: &str,
     cut: Option<Cut>,
 ) -> Result<()> {
-    let mut cmd = ffmpeg_input(input);
-    original_output(&mut cmd, output, codec, cut);
-    run(&mut cmd).await?;
+    extract(input, output, None, codec, cut, None).await?;
     Ok(())
 }
 
@@ -165,6 +220,7 @@ pub async fn extract_original(
 /// outputs. Each ffmpeg start costs about 30 ms of CPU (loading its libraries,
 /// opening and demuxing the input), so doing both in one run saves a whole
 /// process per job. Both outputs get the same `cut`, taken from `input`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn extract_original_and_voice(
     input: &Path,
     original: &Path,
@@ -172,11 +228,22 @@ pub async fn extract_original_and_voice(
     codec: &str,
     cut: Option<Cut>,
 ) -> Result<()> {
-    let mut cmd = ffmpeg_input(input);
-    original_output(&mut cmd, original, codec, cut);
-    voice_output(&mut cmd, voice, cut);
-    run(&mut cmd).await?;
+    extract(input, original, Some(voice), codec, cut, None).await?;
     Ok(())
+}
+
+/// What a job runs: the original, the voice (`None` when a voice message is
+/// resent by `file_id`) and the fingerprint samples, in one ffmpeg run.
+/// Returns whether the samples were written (see [`extract`]).
+pub async fn extract_for_job(
+    input: &Path,
+    original: &Path,
+    voice: Option<&Path>,
+    codec: &str,
+    cut: Option<Cut>,
+    pcm: Pcm<'_>,
+) -> Result<bool> {
+    extract(input, original, voice, codec, cut, Some(pcm)).await
 }
 
 /// Convert anything with audio into an OGG/Opus voice file. The bot itself

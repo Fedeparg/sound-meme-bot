@@ -74,7 +74,7 @@ pub async fn connect_memory() -> Result<SqlitePool> {
     Ok(pool)
 }
 
-pub async fn insert(pool: &SqlitePool, s: &NewSound) -> Result<i64> {
+pub async fn insert<'e>(db: impl sqlx::SqliteExecutor<'e>, s: &NewSound) -> Result<i64> {
     let id = sqlx::query(
         "INSERT INTO sounds (title, tags, search_text, voice_file_id, voice_unique_id,
                              source_unique_id, original_path, original_bytes, duration_secs, added_by)
@@ -90,7 +90,7 @@ pub async fn insert(pool: &SqlitePool, s: &NewSound) -> Result<i64> {
     .bind(s.original_bytes)
     .bind(s.duration_secs)
     .bind(s.added_by)
-    .execute(pool)
+    .execute(db)
     .await?
     .last_insert_rowid();
     Ok(id)

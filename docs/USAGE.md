@@ -11,6 +11,7 @@ shows the essentials too. If you run your own copy, use its username instead.
 - [Add a sound from YouTube](#add-a-sound-from-youtube)
 - [Add many sounds at once](#add-many-sounds-at-once)
 - [Limits and duplicates](#limits-and-duplicates)
+- [When a sound already exists](#when-a-sound-already-exists)
 - [Usage numbers](#usage-numbers)
 - [A note for whoever runs the bot](#a-note-for-whoever-runs-the-bot)
 
@@ -148,6 +149,39 @@ youtu.be/dQw4w9WgXcQ?t=43                         → uses the link's own timest
 - **Duplicates:** the same file is saved once; sending it again points you to
   the existing sound. Different slices of one voice note are different sounds,
   and the same YouTube video with the same start and end is one sound.
+  Different files that *sound* the same are handled below.
+
+## When a sound already exists
+
+The bot listens to every new sound and compares it with all the saved ones, so
+the same meme doesn't end up in the library five times (a voice note, an MP3
+of it and a YouTube clip of it all sound alike to the bot). It is not a
+filter: **you always get the last word on your own sound.**
+
+If your new sound is very similar to one or more saved sounds, the bot:
+
+1. sends you the existing sound(s) (up to 3, marked "almost identical", "very
+   similar" or "similar"), so you can listen to them;
+2. sends your new sound with two buttons: **✅ Keep mine** (it is saved like
+   any other) or **🗑️ Discard** (it is deleted);
+3. reminds you, politely, that one person runs this bot on their own computer
+   and storage, so please don't re-add sounds that already exist.
+
+Good to know:
+
+- Only you can press the buttons on your sound, and they can only keep or
+  discard *your new one*. Nobody can replace or delete a sound that someone
+  else added (you can still `/rename` and `/delete` your own).
+- The question stays open for 24 hours, even if the bot restarts. After that
+  the sound is discarded. You can have 5 questions open at once.
+- It recognises the same sound re-encoded (voice note, MP3, AAC...), louder or
+  quieter, with a bit of noise, with silence added or trimmed, or a piece cut
+  out of a longer clip. It does **not** recognise a sound that was sped up or
+  slowed down, pitch-shifted, or a different recording or voice of the same
+  words. Very short or noisy effects (an explosion, a bass boom) may not have
+  enough to compare, so they are saved without a question.
+- Sending the *exact same file* again is not a question: it points you to the
+  existing sound, as before.
 
 ## Usage numbers
 

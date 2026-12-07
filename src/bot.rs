@@ -17,6 +17,7 @@ use crate::{
     commands::Command,
     db,
     jobs::{self, Job, Source},
+    similar,
     status::{no_preview, reply_params},
     storage,
     text::{self, parse_labels},
@@ -222,6 +223,16 @@ async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
             ))
             .reply_parameters(reply_params(job.message))
             .await?;
+        return Ok(());
+    }
+    // The same file is already waiting for its owner's "keep or discard".
+    if similar::is_pending(&state.pool, &job.source_unique_id).await? {
+        bot.send_message(
+            job.chat,
+            "⏳ That one is already waiting for your answer. Tap Keep mine or Discard on it.",
+        )
+        .reply_parameters(reply_params(job.message))
+        .await?;
         return Ok(());
     }
     let limit = jobs::job_limit(&state.cfg, job.user);
