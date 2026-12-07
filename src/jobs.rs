@@ -287,15 +287,8 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
 
     // 5. Save: budget check + move file + insert, under one lock so two jobs
     //    can't both squeeze into the last few MB.
-    let labels = job.labels.clone().unwrap_or_else(|| Labels {
-        title: text::truncate_chars(
-            job.fallback_title
-                .as_deref()
-                .or(title_from_source.as_deref())
-                .unwrap_or("untitled"),
-            text::MAX_TITLE_CHARS,
-        ),
-        tags: vec![],
+    let labels = job.labels.clone().unwrap_or_else(|| {
+        default_labels(job.fallback_title.as_deref(), title_from_source.as_deref())
     });
     let saved = save(
         state,
@@ -468,9 +461,123 @@ async fn download(bot: &TgBot, file_id: &FileId, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Labels for a sound sent without a caption.
+///
+/// - A file's own name or song title (`fallback`) is read like a caption, so
+///   `vine_boom #boom #classic.mp3` becomes "vine boom" tagged boom, classic.
+///   That lets the admin drop a folder of well-named files with no typing.
+///   Underscores become spaces, since file names rarely have real spaces.
+/// - Otherwise the source's own title (a YouTube video's), taken as is: video
+///   titles are full of `#shorts`-style hashtags that aren't our tags.
+/// - Otherwise "untitled".
+pub fn default_labels(fallback: Option<&str>, source_title: Option<&str>) -> Labels {
+    if let Some(labels) = fallback.and_then(|f| text::parse_labels(&f.replace('_', " "))) {
+        return labels;
+    }
+    Labels {
+        title: text::truncate_chars(source_title.unwrap_or("untitled"), text::MAX_TITLE_CHARS)
+            .trim_end()
+            .to_string(),
+        tags: vec![],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn labels(title: &str, tags: &[&str]) -> Labels {
+        Labels {
+            title: title.into(),
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn file_names_carry_title_and_tags() {
+        assert_eq!(
+            default_labels(Some("vine boom #boom #classic"), None),
+            labels("vine boom", &["boom", "classic"])
+        );
+        assert_eq!(
+            default_labels(Some("vine_boom_#boom"), None),
+            labels("vine boom", &["boom"]),
+            "underscores are spaces"
+        );
+        assert_eq!(
+            default_labels(Some("Airhorn #LOUD #loud"), None),
+            labels("Airhorn", &["loud"]),
+            "tags are lowercased and deduplicated, the title keeps its case"
+        );
+    }
+
+    #[test]
+    fn a_plain_file_name_is_just_the_title() {
+        assert_eq!(
+            default_labels(Some("track01"), None),
+            labels("track01", &[])
+        );
+        assert_eq!(
+            default_labels(Some("bruh"), Some("video title")),
+            labels("bruh", &[]),
+            "the file name wins over the source title"
+        );
+    }
+
+    #[test]
+    fn only_tags_in_a_file_name_become_the_title() {
+        assert_eq!(
+            default_labels(Some("#wow #epic"), None),
+            labels("wow epic", &["wow", "epic"])
+        );
+    }
+
+    #[test]
+    fn an_unusable_file_name_falls_back() {
+        for name in ["", "   ", "___", "#", "# #"] {
+            assert_eq!(
+                default_labels(Some(name), Some("Video title")),
+                labels("Video title", &[]),
+                "{name:?}"
+            );
+            assert_eq!(
+                default_labels(Some(name), None),
+                labels("untitled", &[]),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_titles_keep_their_hashtags_as_text() {
+        assert_eq!(
+            default_labels(None, Some("Funny cat #shorts #viral")),
+            labels("Funny cat #shorts #viral", &[])
+        );
+    }
+
+    #[test]
+    fn nothing_at_all_is_untitled() {
+        assert_eq!(default_labels(None, None), labels("untitled", &[]));
+    }
+
+    #[test]
+    fn long_names_are_cut_to_the_title_limit() {
+        let long = "a".repeat(text::MAX_TITLE_CHARS + 50);
+        let from_file = default_labels(Some(&format!("{long} #tag")), None);
+        assert_eq!(from_file.title.chars().count(), text::MAX_TITLE_CHARS);
+        assert_eq!(from_file.tags, vec!["tag".to_string()]);
+        let from_source = default_labels(None, Some(&long));
+        assert_eq!(from_source.title.chars().count(), text::MAX_TITLE_CHARS);
+    }
+
+    #[test]
+    fn accents_and_emoji_in_file_names_survive() {
+        assert_eq!(
+            default_labels(Some("canción_épica 🔥 #españa"), None),
+            labels("canción épica 🔥", &["españa"])
+        );
+    }
 
     /// A config with only `ADMIN_ID` set (or nothing), the rest defaults.
     fn cfg_with_admin(admin: Option<&str>) -> Config {
