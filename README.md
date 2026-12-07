@@ -51,12 +51,22 @@ Needs Rust, `ffmpeg` and `ffprobe`.
 ## Run it with Docker (Unraid)
 
 ```bash
+mkdir -p data && chown 99:100 data   # the bot runs as 99:100 and must own its data folder
 docker compose up -d --build
 ```
 
 `compose.yaml` limits the container to 2 CPUs and 512 MB of RAM, runs it as `99:100` (Unraid's `nobody:users`), and stores everything in `./data`. CI publishes `ghcr.io/fedeparg/sound-meme-bot:latest` on every merge to `main`, so on the NAS you can `docker compose pull && docker compose up -d` without building.
 
 The image is a multi-stage build. Dependencies are compiled in their own cached layer. ffmpeg comes as prebuilt static binaries (not compiled), and the runtime is distroless: no shell, just glibc and CA certificates.
+
+## Where the token lives
+
+Only where the bot runs. It's never in git, the Docker image (which is public) or CI.
+
+- **NAS (production):** `/mnt/user/appdata/sound-meme-bot/.env`, next to `compose.yaml`, with `chmod 600`. If you use Unraid's Docker UI instead of compose, add `TELOXIDE_TOKEN` as a variable in the container template. Keep a copy in your password manager.
+- **Mac (development):** use a **separate test bot** (a second `/newbot` in BotFather) in your local `.env`. Two copies of the bot running with the same token kick each other off Telegram's update stream.
+- **Updates:** CI publishes the image, and the NAS pulls it (`docker compose pull && docker compose up -d`). Nothing has to reach into the NAS, so GitHub never needs the token.
+- **Leaked token:** `/revoke` in BotFather, then update `.env`.
 
 ## Configuration
 

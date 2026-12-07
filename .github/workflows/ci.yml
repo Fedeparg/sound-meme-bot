@@ -5,10 +5,15 @@ on:
   push:
     branches: [main]
 
-# A newer push to the same branch/PR cancels the older run.
+# A newer push to the same PR cancels the older run. Runs on main are never
+# cancelled, so an image publish can't be cut off halfway.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Read-only token by default; the docker job asks for package writes itself.
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always

@@ -10,6 +10,8 @@ services:
     environment:
       DATA_DIR: /data
     volumes:
+      # Create it first with the right owner, or Docker makes it as root and
+      # the bot can't write:  mkdir -p data && chown 99:100 data
       - ./data:/data
     # Unraid's appdata belongs to nobody:users (99:100).
     user: "99:100"
