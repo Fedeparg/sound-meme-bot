@@ -50,7 +50,10 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
         // WAL lets readers (inline search) run while a writer inserts.
         .journal_mode(SqliteJournalMode::Wal)
         .busy_timeout(Duration::from_secs(5));
-    let pool = SqlitePoolOptions::new().max_connections(4).connect_with(opts).await?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(opts)
+        .await?;
     sqlx::migrate!().run(&pool).await?;
     Ok(pool)
 }
@@ -61,7 +64,10 @@ pub async fn connect(path: &Path) -> Result<SqlitePool> {
 pub async fn connect_memory() -> Result<SqlitePool> {
     use std::str::FromStr;
     let opts = SqliteConnectOptions::from_str("sqlite::memory:")?;
-    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?;
     sqlx::migrate!().run(&pool).await?;
     Ok(pool)
 }
@@ -89,7 +95,10 @@ pub async fn insert(pool: &SqlitePool, s: &NewSound) -> Result<i64> {
 }
 
 pub async fn get(pool: &SqlitePool, id: i64) -> Result<Option<Sound>> {
-    Ok(sqlx::query_as("SELECT * FROM sounds WHERE id = ?").bind(id).fetch_optional(pool).await?)
+    Ok(sqlx::query_as("SELECT * FROM sounds WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
 }
 
 /// Exact-duplicate lookup: matches what the user sent, or the voice we made from it.
@@ -129,11 +138,13 @@ pub async fn search(pool: &SqlitePool, query: &str, limit: i64, offset: i64) -> 
 
 /// A user's own sounds, newest first (for /mine).
 pub async fn list_by_user(pool: &SqlitePool, user: i64, limit: i64) -> Result<Vec<Sound>> {
-    Ok(sqlx::query_as("SELECT * FROM sounds WHERE added_by = ? ORDER BY id DESC LIMIT ?")
-        .bind(user)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?)
+    Ok(
+        sqlx::query_as("SELECT * FROM sounds WHERE added_by = ? ORDER BY id DESC LIMIT ?")
+            .bind(user)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?,
+    )
 }
 
 pub async fn rename(pool: &SqlitePool, id: i64, labels: &Labels) -> Result<bool> {
@@ -149,10 +160,12 @@ pub async fn rename(pool: &SqlitePool, id: i64, labels: &Labels) -> Result<bool>
 
 /// Delete and return the row, so the caller can remove the original file too.
 pub async fn delete(pool: &SqlitePool, id: i64) -> Result<Option<Sound>> {
-    Ok(sqlx::query_as("DELETE FROM sounds WHERE id = ? RETURNING *")
-        .bind(id)
-        .fetch_optional(pool)
-        .await?)
+    Ok(
+        sqlx::query_as("DELETE FROM sounds WHERE id = ? RETURNING *")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?,
+    )
 }
 
 /// Bytes used by stored originals, according to the DB.
@@ -165,7 +178,9 @@ pub async fn total_bytes(pool: &SqlitePool) -> Result<u64> {
 
 /// Escape LIKE wildcards so a query for "100%" doesn't match everything.
 fn escape_like(s: &str) -> String {
-    s.replace('\\', r"\\").replace('%', r"\%").replace('_', r"\_")
+    s.replace('\\', r"\\")
+        .replace('%', r"\%")
+        .replace('_', r"\_")
 }
 
 #[cfg(test)]
@@ -211,23 +226,41 @@ mod tests {
     #[tokio::test]
     async fn search_matches_title_tags_accents_all_words() {
         let pool = connect_memory().await.unwrap();
-        insert(&pool, &sample("Canción triste #sad", "u1")).await.unwrap();
-        insert(&pool, &sample("happy song #fun", "u2")).await.unwrap();
+        insert(&pool, &sample("Canción triste #sad", "u1"))
+            .await
+            .unwrap();
+        insert(&pool, &sample("happy song #fun", "u2"))
+            .await
+            .unwrap();
 
         let titles = |v: Vec<Sound>| v.into_iter().map(|s| s.title).collect::<Vec<_>>();
-        assert_eq!(titles(search(&pool, "CANCION", 50, 0).await.unwrap()), ["Canción triste"]);
-        assert_eq!(titles(search(&pool, "#sad", 50, 0).await.unwrap()), ["Canción triste"]);
-        assert_eq!(titles(search(&pool, "song fun", 50, 0).await.unwrap()), ["happy song"]);
+        assert_eq!(
+            titles(search(&pool, "CANCION", 50, 0).await.unwrap()),
+            ["Canción triste"]
+        );
+        assert_eq!(
+            titles(search(&pool, "#sad", 50, 0).await.unwrap()),
+            ["Canción triste"]
+        );
+        assert_eq!(
+            titles(search(&pool, "song fun", 50, 0).await.unwrap()),
+            ["happy song"]
+        );
         assert!(search(&pool, "song sad", 50, 0).await.unwrap().is_empty());
         // Empty query: newest first.
-        assert_eq!(titles(search(&pool, "  ", 50, 0).await.unwrap()), ["happy song", "Canción triste"]);
+        assert_eq!(
+            titles(search(&pool, "  ", 50, 0).await.unwrap()),
+            ["happy song", "Canción triste"]
+        );
     }
 
     #[tokio::test]
     async fn search_paginates() {
         let pool = connect_memory().await.unwrap();
         for i in 0..5 {
-            insert(&pool, &sample(&format!("s{i}"), &format!("u{i}"))).await.unwrap();
+            insert(&pool, &sample(&format!("s{i}"), &format!("u{i}")))
+                .await
+                .unwrap();
         }
         assert_eq!(search(&pool, "", 2, 0).await.unwrap().len(), 2);
         assert_eq!(search(&pool, "", 2, 4).await.unwrap().len(), 1);
@@ -258,7 +291,11 @@ mod tests {
     async fn rename_and_delete() {
         let pool = connect_memory().await.unwrap();
         let id = insert(&pool, &sample("old", "u1")).await.unwrap();
-        assert!(rename(&pool, id, &parse_labels("new name #x").unwrap()).await.unwrap());
+        assert!(
+            rename(&pool, id, &parse_labels("new name #x").unwrap())
+                .await
+                .unwrap()
+        );
         assert_eq!(search(&pool, "new x", 50, 0).await.unwrap().len(), 1);
         assert!(search(&pool, "old", 50, 0).await.unwrap().is_empty());
 

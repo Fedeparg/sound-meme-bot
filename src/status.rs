@@ -63,14 +63,25 @@ impl Status {
         text: &str,
     ) -> Result<Self, RequestError> {
         let msg = bot.send_message(chat, text).reply_to(about).await?;
-        Ok(Status { bot, chat, about, current: msg.id, activity })
+        Ok(Status {
+            bot,
+            chat,
+            about,
+            current: msg.id,
+            activity,
+        })
     }
 
     /// Show new text. Status updates are best-effort: errors are logged, not returned,
     /// so a hiccup editing a message never fails the actual work.
     pub async fn set(&mut self, text: &str) {
         if is_buried(self.current, self.activity.latest_user_message(self.chat)) {
-            match self.bot.send_message(self.chat, text).reply_to(self.about).await {
+            match self
+                .bot
+                .send_message(self.chat, text)
+                .reply_to(self.about)
+                .await
+            {
                 Ok(fresh) => {
                     let old = std::mem::replace(&mut self.current, fresh.id);
                     let _ = self.bot.delete_message(self.chat, old).await;
@@ -79,7 +90,11 @@ impl Status {
             }
             return;
         }
-        match self.bot.edit_message_text(self.chat, self.current, text).await {
+        match self
+            .bot
+            .edit_message_text(self.chat, self.current, text)
+            .await
+        {
             Ok(_) | Err(RequestError::Api(ApiError::MessageNotModified)) => {}
             Err(e) => log::warn!("could not edit status: {e}"),
         }
