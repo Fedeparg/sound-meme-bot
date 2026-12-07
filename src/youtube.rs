@@ -115,10 +115,10 @@ impl ClipError {
 /// by every "I can't use that" reply.
 pub fn howto(max_clip_seconds: u32) -> String {
     format!(
-        "🔊 How to add a sound:
-• Send or forward a voice note, audio file or video, with a title and #tags as the caption: bruh moment #bruh. If you forwarded it, reply to it with the title instead.
-• Keep only part of it by starting with times: 0:05 0:12 bruh moment #bruh (just a start, 0:05, keeps {max_clip_seconds} s).
-• From YouTube, send the link and times:
+        "💡 How to add a sound:
+- Send or forward a voice note, audio file or video, with a title and #tags as the caption: bruh moment #bruh. If you forwarded it, reply to it with the title instead.
+- Keep only part of it by starting with times: 0:05 0:12 bruh moment #bruh (just a start, 0:05, keeps {max_clip_seconds} s).
+- From YouTube, send the link and times:
   youtu.be/ID 1:23 → {max_clip_seconds} s from 1:23
   youtu.be/ID 1:23 1:30 bruh moment #bruh → just 1:23–1:30
   youtu.be/ID?t=83 → uses the link's own timestamp
@@ -1373,6 +1373,23 @@ mod tests {
         assert!(h.contains("forward"));
         assert!(h.contains("reply to it"));
         assert!(h.contains("0:05 0:12 bruh moment #bruh"));
+    }
+
+    #[test]
+    fn howto_lists_with_plain_dashes() {
+        // "•" renders oddly in Telegram, so the list uses "- ".
+        let h = howto(20);
+        assert!(!h.contains('•'), "{h}");
+        let items = h.lines().filter(|l| l.starts_with("- ")).count();
+        assert_eq!(items, 3, "{h}");
+    }
+
+    #[test]
+    fn howto_heading_differs_from_the_help_heading() {
+        // /help starts with "🔊 Sound-meme bot" and then shows the how-to, so
+        // the how-to gets its own emoji instead of a second speaker.
+        assert!(howto(20).starts_with("💡 How to add a sound:"));
+        assert!(!howto(20).contains('🔊'));
     }
 
     #[test]
