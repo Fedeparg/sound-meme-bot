@@ -1,0 +1,1017 @@
+//! "Does this new sound already exist?": storing fingerprints, searching them,
+//! the table of sounds waiting for their owner's decision, and the backfill.
+//!
+//! Nothing here talks to Telegram (that is `offer.rs`), so all of it can be
+//! tested with an in-memory database and reused by the profiling harness.
+//!
+//! **How the search works.** Every saved sound has one row in `fingerprints`
+//! (its sorted landmarks as a blob). Checking a new clip reads the rows in
+//! batches of [`BATCH`] and runs [`fingerprint::compare`] against each: a
+//! plain scan over every sound ("brute force"). That sounds naive but is
+//! right at this size: comparing two clips is a merge of two short sorted
+//! arrays (microseconds), a library of 10,000 sounds is about 25 MB of blobs,
+//! and a save already costs seconds of ffmpeg and upload. An inverted index
+//! (hash → sounds) would be faster to query but needs about 10x the storage
+//! and extra code to keep in step on every insert and delete. The measured
+//! numbers are in the PR and `docs/DEVELOPMENT.md`.
+
+use std::{path::Path, sync::Arc};
+
+use anyhow::{Context, Result};
+use sqlx::{FromRow, SqliteExecutor, SqlitePool};
+
+use crate::{
+    db::{self, Sound},
+    fingerprint::{self, Landmark, Match},
+    text::Labels,
+};
+
+/// Rows read per query while scanning, and per `spawn_blocking` hop.
+const BATCH: i64 = 1000;
+/// Most existing sounds shown next to a new one.
+pub const MAX_SHOWN: usize = 3;
+/// Sounds one user may have waiting for a decision at once.
+pub const MAX_PENDING_PER_USER: i64 = 5;
+/// A question nobody answers is dropped (and its audio deleted) after this.
+pub const PENDING_TTL_SECS: i64 = 24 * 60 * 60;
+
+// ---------- fingerprints in the database ----------
+
+/// Save (or replace) a sound's fingerprint. Takes any executor, so it can run
+/// inside the same transaction as the sound's own insert.
+pub async fn store_fingerprint<'e>(
+    db: impl SqliteExecutor<'e>,
+    sound_id: i64,
+    fp: &[Landmark],
+) -> Result<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO fingerprints (sound_id, version, landmarks) VALUES (?, ?, ?)",
+    )
+    .bind(sound_id)
+    .bind(fingerprint::VERSION as i64)
+    .bind(fingerprint::to_blob(fp))
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A saved sound that resembles the new clip.
+#[derive(Debug, Clone)]
+pub struct Candidate {
+    pub sound: Sound,
+    pub score: Match,
+}
+
+/// Compare `fp` with one batch of stored blobs; the pure core of the scan.
+/// Rows whose blob is damaged are skipped (logged), never fatal.
+pub fn scan_batch(fp: &[Landmark], rows: &[(i64, Vec<u8>)]) -> Vec<(i64, Match)> {
+    rows.iter()
+        .filter_map(|(id, blob)| match fingerprint::from_blob(blob) {
+            Ok(other) => {
+                let m = fingerprint::compare(fp, &other);
+                m.is_similar().then_some((*id, m))
+            }
+            Err(e) => {
+                log::warn!("sound #{id} has a damaged fingerprint: {e}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// Strongest first (most aligned landmarks, then newest), at most `n`.
+pub fn best(mut hits: Vec<(i64, Match)>, n: usize) -> Vec<(i64, Match)> {
+    hits.sort_by(|a, b| b.1.aligned.cmp(&a.1.aligned).then(b.0.cmp(&a.0)));
+    hits.truncate(n);
+    hits
+}
+
+/// Ids and scores of the saved sounds that resemble `fp`, strongest first.
+/// Scans every stored fingerprint in batches; the comparing runs on a
+/// blocking thread so other users are not held up.
+pub async fn find_similar_ids(
+    pool: &SqlitePool,
+    fp: &[Landmark],
+    n: usize,
+) -> Result<Vec<(i64, Match)>> {
+    if fp.is_empty() {
+        return Ok(Vec::new());
+    }
+    let fp: Arc<[Landmark]> = fp.into();
+    let (mut after, mut hits) = (0i64, Vec::new());
+    loop {
+        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT sound_id, landmarks FROM fingerprints
+             WHERE sound_id > ? AND length(landmarks) > 0 ORDER BY sound_id LIMIT ?",
+        )
+        .bind(after)
+        .bind(BATCH)
+        .fetch_all(pool)
+        .await?;
+        let Some(last) = rows.last() else { break };
+        after = last.0;
+        let full = rows.len() as i64 == BATCH;
+        let fp = fp.clone();
+        hits.extend(
+            tokio::task::spawn_blocking(move || scan_batch(&fp, &rows))
+                .await
+                .context("fingerprint scan failed")?,
+        );
+        if !full {
+            break;
+        }
+    }
+    Ok(best(hits, n))
+}
+
+/// Like [`find_similar_ids`], with the full sound rows (for showing them).
+pub async fn find_similar(pool: &SqlitePool, fp: &[Landmark]) -> Result<Vec<Candidate>> {
+    let mut out = Vec::new();
+    for (id, score) in find_similar_ids(pool, fp, MAX_SHOWN).await? {
+        // A sound deleted between the scan and now is simply not shown.
+        if let Some(sound) = db::get(pool, id).await? {
+            out.push(Candidate { sound, score });
+        }
+    }
+    Ok(out)
+}
+
+// ---------- backfill ----------
+
+/// What a backfill pass did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Backfilled {
+    /// Fingerprints computed and stored (including empty ones).
+    pub done: usize,
+    /// Original file missing: stored as empty so it is not retried.
+    pub missing: usize,
+    /// Could not be fingerprinted this time (retried on the next start).
+    pub failed: usize,
+}
+
+/// Sounds without a fingerprint of the current version, after `after_id`.
+async fn next_unfingerprinted(
+    pool: &SqlitePool,
+    after_id: i64,
+    limit: i64,
+) -> Result<Vec<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "SELECT s.id, s.original_path FROM sounds s
+         LEFT JOIN fingerprints f ON f.sound_id = s.id
+         WHERE s.id > ? AND (f.sound_id IS NULL OR f.version != ?)
+         ORDER BY s.id LIMIT ?",
+    )
+    .bind(after_id)
+    .bind(fingerprint::VERSION as i64)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Fingerprint every saved sound that lacks one (or has an outdated one),
+/// oldest first. One sound at a time, and each waits for a permit from `gate`
+/// first: pass the job queue's semaphore and the backfill never uses more than
+/// one job's worth of CPU, and queued uploads go ahead of it.
+///
+/// A failure on one sound is logged and skipped, never fatal; it is retried
+/// on the next start. (The scan moves forward by id, so a sound that keeps
+/// failing cannot make this loop forever.)
+pub async fn backfill(
+    pool: &SqlitePool,
+    data_dir: &Path,
+    gate: &tokio::sync::Semaphore,
+) -> Result<Backfilled> {
+    let mut report = Backfilled::default();
+    let mut after = 0;
+    loop {
+        let batch = next_unfingerprinted(pool, after, 50).await?;
+        let Some(last) = batch.last() else { break };
+        after = last.0;
+        for (id, relative) in batch {
+            let _permit = gate.acquire().await?;
+            let path = data_dir.join(&relative);
+            if !path.is_file() {
+                log::warn!("sound #{id}: original {relative} is missing; no fingerprint");
+                store_fingerprint(pool, id, &[]).await?;
+                report.missing += 1;
+                continue;
+            }
+            match fingerprint::fingerprint_file(&path).await {
+                Ok(fp) => {
+                    store_fingerprint(pool, id, &fp).await?;
+                    report.done += 1;
+                }
+                Err(e) => {
+                    log::warn!("sound #{id}: could not fingerprint {relative}: {e:#}");
+                    report.failed += 1;
+                }
+            }
+            if (report.done + report.missing + report.failed) % 100 == 0 {
+                log::info!("fingerprint backfill: {report:?} so far");
+            }
+        }
+    }
+    Ok(report)
+}
+
+// ---------- sounds waiting for a decision ----------
+
+/// A new sound that resembles a saved one, waiting for "Keep mine" / "Discard".
+#[derive(Debug, Clone, FromRow)]
+pub struct Pending {
+    pub id: i64,
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub added_by: i64,
+    pub title: String,
+    pub tags: String,
+    pub voice_file_id: String,
+    pub voice_unique_id: String,
+    pub source_unique_id: String,
+    pub original_bytes: i64,
+    pub duration_secs: f64,
+    pub landmarks: Vec<u8>,
+    pub created_at: String,
+}
+
+impl Pending {
+    pub fn labels(&self) -> Labels {
+        Labels {
+            title: self.title.clone(),
+            tags: self.tags.split_whitespace().map(str::to_string).collect(),
+        }
+    }
+
+    pub fn fingerprint(&self) -> Result<Vec<Landmark>> {
+        fingerprint::from_blob(&self.landmarks)
+    }
+}
+
+/// Where a waiting sound's audio is kept, relative to DATA_DIR. The name comes
+/// from `source_unique_id`, which is URL-safe base64 or `yt-<id>-<ms>-<ms>`:
+/// safe in a file name, like the names in `originals/`.
+pub fn pending_path(source_unique_id: &str) -> String {
+    format!("pending/{source_unique_id}.mka")
+}
+
+/// What to store when a sound starts waiting.
+pub struct NewPending<'a> {
+    pub chat_id: i64,
+    pub message_id: i64,
+    pub added_by: i64,
+    pub labels: &'a Labels,
+    pub voice_file_id: &'a str,
+    pub voice_unique_id: &'a str,
+    pub source_unique_id: &'a str,
+    pub original_bytes: i64,
+    pub duration_secs: f64,
+    pub fingerprint: &'a [Landmark],
+}
+
+/// Start waiting. `None` means this exact file is already waiting
+/// (`source_unique_id` is unique), so nothing was stored.
+pub async fn hold(pool: &SqlitePool, p: &NewPending<'_>) -> Result<Option<i64>> {
+    let done = sqlx::query(
+        "INSERT INTO pending_sounds (chat_id, message_id, added_by, title, tags, voice_file_id,
+                                     voice_unique_id, source_unique_id, original_bytes,
+                                     duration_secs, landmarks)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(p.chat_id)
+    .bind(p.message_id)
+    .bind(p.added_by)
+    .bind(&p.labels.title)
+    .bind(p.labels.tags.join(" "))
+    .bind(p.voice_file_id)
+    .bind(p.voice_unique_id)
+    .bind(p.source_unique_id)
+    .bind(p.original_bytes)
+    .bind(p.duration_secs)
+    .bind(fingerprint::to_blob(p.fingerprint))
+    .execute(pool)
+    .await;
+    match done {
+        Ok(r) => Ok(Some(r.last_insert_rowid())),
+        Err(e)
+            if e.as_database_error()
+                .is_some_and(|d| d.is_unique_violation()) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Take a waiting sound to act on it. One statement, so it is atomic: two
+/// taps at once, or "Keep" racing "Discard", give the row to exactly one
+/// caller. Only the user who added it can take it: for anyone else, and for
+/// a row that expired or was already answered, the result is `None`.
+pub async fn claim(pool: &SqlitePool, id: i64, user: i64) -> Result<Option<Pending>> {
+    Ok(
+        sqlx::query_as("DELETE FROM pending_sounds WHERE id = ? AND added_by = ? RETURNING *")
+            .bind(id)
+            .bind(user)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+pub async fn pending_count(pool: &SqlitePool, user: i64) -> Result<i64> {
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pending_sounds WHERE added_by = ?")
+        .bind(user)
+        .fetch_one(pool)
+        .await?;
+    Ok(n)
+}
+
+/// Is this exact file already waiting for its owner's answer?
+pub async fn is_pending(pool: &SqlitePool, source_unique_id: &str) -> Result<bool> {
+    let (n,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM pending_sounds WHERE source_unique_id = ?")
+            .bind(source_unique_id)
+            .fetch_one(pool)
+            .await?;
+    Ok(n > 0)
+}
+
+/// Disk used by waiting audio. Counted against the storage limit, so
+/// questions nobody answers cannot quietly fill the NAS.
+pub async fn pending_bytes(pool: &SqlitePool) -> Result<u64> {
+    let (sum,): (i64,) =
+        sqlx::query_as("SELECT COALESCE(SUM(original_bytes), 0) FROM pending_sounds")
+            .fetch_one(pool)
+            .await?;
+    Ok(sum as u64)
+}
+
+/// Remove and return the rows older than `max_age_secs`.
+pub async fn take_expired(pool: &SqlitePool, max_age_secs: i64) -> Result<Vec<Pending>> {
+    Ok(sqlx::query_as(
+        "DELETE FROM pending_sounds WHERE created_at < datetime('now', ?) RETURNING *",
+    )
+    .bind(format!("-{max_age_secs} seconds"))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// `source_unique_id` of every waiting sound (to spot stray files in `pending/`).
+pub async fn pending_ids(pool: &SqlitePool) -> Result<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT source_unique_id FROM pending_sounds")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+// ---------- button data and wording (pure) ----------
+
+/// The two answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    Keep,
+    Discard,
+}
+
+/// What a button carries back to us (Telegram allows up to 64 bytes).
+pub fn callback_data(choice: Choice, pending_id: i64) -> String {
+    let word = match choice {
+        Choice::Keep => "keep",
+        Choice::Discard => "drop",
+    };
+    format!("{word}:{pending_id}")
+}
+
+/// The inverse of [`callback_data`]. Strict: callback data comes from the
+/// network, so anything but `keep:<digits>` or `drop:<digits>` is refused.
+pub fn parse_callback(data: &str) -> Option<(Choice, i64)> {
+    let (word, id) = data.split_once(':')?;
+    let choice = match word {
+        "keep" => Choice::Keep,
+        "drop" => Choice::Discard,
+        _ => return None,
+    };
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((choice, id.parse().ok()?))
+}
+
+/// A friendly word for a score, instead of a percentage that would mislead
+/// (a 40% share of landmarks can already be the same meme in another cut).
+pub fn closeness(m: &Match) -> &'static str {
+    if m.similarity >= 0.6 {
+        "almost identical"
+    } else if m.similarity >= 0.3 {
+        "very similar"
+    } else {
+        "similar"
+    }
+}
+
+/// Caption under an existing sound shown next to the new one. It avoids the
+/// words "sound #N", which our "Saved" captions use: replying to a message
+/// with those words renames that sound.
+pub fn existing_caption(id: i64, title: &str, m: &Match) -> String {
+    format!("Already saved: #{id} {title} ({})", closeness(m))
+}
+
+/// The question under the new sound. `matches` is (id, title) of what it resembles.
+pub fn question_caption(matches: &[(i64, String)]) -> String {
+    let which = match matches {
+        [] => "a sound that is already saved".to_string(),
+        [(id, title)] => format!("#{id} {title}"),
+        many => format!(
+            "{} ({} sounds above)",
+            many.iter()
+                .map(|(id, _)| format!("#{id}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            many.len()
+        ),
+    };
+    format!(
+        "🔁 This one sounds a lot like {which}.\n\n\
+         Do you still want to keep yours? A friendly reminder: one person runs this bot \
+         with their own computer and storage, so please don't re-add sounds that already \
+         exist. Thank you! 🙏"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::parse_labels;
+
+    fn lm(hash: u32, frame: u32) -> Landmark {
+        (hash as u64) << 32 | frame as u64
+    }
+
+    /// A made-up fingerprint: `n` landmarks, different for each `seed`.
+    fn fake(seed: u32, n: u32) -> Vec<Landmark> {
+        let mut fp: Vec<Landmark> = (0..n)
+            .map(|i| lm(seed * 100_003 + i * 7919 % 4_000_000, i * 2))
+            .collect();
+        fp.sort_unstable();
+        fp
+    }
+
+    async fn add_sound(pool: &SqlitePool, caption: &str, uid: &str, user: i64) -> i64 {
+        db::insert(
+            pool,
+            &db::NewSound {
+                labels: parse_labels(caption).unwrap(),
+                voice_file_id: format!("voice-{uid}"),
+                voice_unique_id: format!("vu-{uid}"),
+                source_unique_id: uid.to_string(),
+                original_path: format!("originals/{uid}.mka"),
+                original_bytes: 1000,
+                duration_secs: 2.0,
+                added_by: user,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    fn new_pending<'a>(
+        labels: &'a Labels,
+        uid: &'a str,
+        user: i64,
+        fp: &'a [Landmark],
+    ) -> NewPending<'a> {
+        NewPending {
+            chat_id: user,
+            message_id: 77,
+            added_by: user,
+            labels,
+            voice_file_id: "vf",
+            voice_unique_id: "vu",
+            source_unique_id: uid,
+            original_bytes: 500,
+            duration_secs: 1.5,
+            fingerprint: fp,
+        }
+    }
+
+    // ---- fingerprints in the database ----
+
+    #[tokio::test]
+    async fn a_stored_fingerprint_is_found_by_a_copy_of_itself() {
+        let pool = db::connect_memory().await.unwrap();
+        let id = add_sound(&pool, "airhorn", "a", 1).await;
+        store_fingerprint(&pool, id, &fake(1, 60)).await.unwrap();
+        let other = add_sound(&pool, "other", "b", 1).await;
+        store_fingerprint(&pool, other, &fake(2, 60)).await.unwrap();
+
+        let found = find_similar(&pool, &fake(1, 60)).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sound.id, id);
+        assert_eq!(found[0].score.similarity, 1.0);
+    }
+
+    #[tokio::test]
+    async fn nothing_similar_means_an_empty_list() {
+        let pool = db::connect_memory().await.unwrap();
+        assert!(
+            find_similar(&pool, &fake(1, 60)).await.unwrap().is_empty(),
+            "empty library"
+        );
+        let id = add_sound(&pool, "x", "a", 1).await;
+        store_fingerprint(&pool, id, &fake(5, 60)).await.unwrap();
+        assert!(find_similar(&pool, &fake(6, 60)).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_empty_fingerprint_matches_nothing_and_is_never_matched() {
+        let pool = db::connect_memory().await.unwrap();
+        let id = add_sound(&pool, "silent", "a", 1).await;
+        store_fingerprint(&pool, id, &[]).await.unwrap();
+        let loud = add_sound(&pool, "loud", "b", 1).await;
+        store_fingerprint(&pool, loud, &fake(3, 60)).await.unwrap();
+        assert!(
+            find_similar(&pool, &[]).await.unwrap().is_empty(),
+            "nothing to look for"
+        );
+        let found = find_similar(&pool, &fake(3, 60)).await.unwrap();
+        assert_eq!(
+            found.iter().map(|c| c.sound.id).collect::<Vec<_>>(),
+            vec![loud]
+        );
+    }
+
+    #[tokio::test]
+    async fn at_most_three_are_returned_strongest_first() {
+        let pool = db::connect_memory().await.unwrap();
+        let query = fake(9, 80);
+        for (i, keep) in [80usize, 40, 60, 20, 30].into_iter().enumerate() {
+            let id = add_sound(&pool, "s", &format!("u{i}"), 1).await;
+            // Each saved sound shares the first `keep` landmarks with the query.
+            let mut fp = query[..keep].to_vec();
+            fp.extend(fake(100 + i as u32, 80 - keep as u32));
+            fp.sort_unstable();
+            store_fingerprint(&pool, id, &fp).await.unwrap();
+        }
+        let found = find_similar(&pool, &query).await.unwrap();
+        assert_eq!(found.len(), MAX_SHOWN);
+        let aligned: Vec<u32> = found.iter().map(|c| c.score.aligned).collect();
+        assert!(aligned.windows(2).all(|w| w[0] >= w[1]), "{aligned:?}");
+        assert_eq!(found[0].sound.id, 1, "the identical one first");
+    }
+
+    #[tokio::test]
+    async fn more_sounds_than_one_batch_are_all_scanned() {
+        let pool = db::connect_memory().await.unwrap();
+        let n = BATCH as usize + 5;
+        for i in 0..n {
+            let id = add_sound(&pool, "s", &format!("u{i}"), 1).await;
+            // Only the very last sound (in a second batch) is the match.
+            let fp = if i == n - 1 {
+                fake(7, 60)
+            } else {
+                fake(1000 + i as u32, 20)
+            };
+            store_fingerprint(&pool, id, &fp).await.unwrap();
+        }
+        let found = find_similar(&pool, &fake(7, 60)).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].sound.id, n as i64);
+    }
+
+    #[tokio::test]
+    async fn storing_twice_replaces_and_deleting_the_sound_removes_it() {
+        let pool = db::connect_memory().await.unwrap();
+        let id = add_sound(&pool, "x", "a", 1).await;
+        store_fingerprint(&pool, id, &fake(1, 30)).await.unwrap();
+        store_fingerprint(&pool, id, &fake(2, 30)).await.unwrap();
+        let (n, version): (i64, i64) =
+            sqlx::query_as("SELECT COUNT(*), MAX(version) FROM fingerprints")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!((n, version), (1, fingerprint::VERSION as i64));
+        assert!(
+            find_similar(&pool, &fake(1, 30)).await.unwrap().is_empty(),
+            "replaced"
+        );
+
+        db::delete(&pool, id).await.unwrap();
+        let (left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM fingerprints")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "ON DELETE CASCADE removed it");
+    }
+
+    #[tokio::test]
+    async fn a_fingerprint_for_a_missing_sound_is_refused() {
+        let pool = db::connect_memory().await.unwrap();
+        assert!(store_fingerprint(&pool, 999, &fake(1, 5)).await.is_err());
+    }
+
+    #[test]
+    fn damaged_rows_are_skipped_not_fatal() {
+        let good = fake(4, 40);
+        let rows = vec![
+            (1, vec![1, 2, 3]),               // not a multiple of 8
+            (2, fingerprint::to_blob(&good)), // the real match
+            (3, Vec::new()),                  // empty
+        ];
+        let hits = scan_batch(&good, &rows);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 2);
+    }
+
+    #[test]
+    fn best_orders_by_aligned_then_newest_and_truncates() {
+        let m = |aligned| Match {
+            aligned,
+            similarity: 0.5,
+        };
+        let hits = vec![(1, m(10)), (2, m(30)), (3, m(30)), (4, m(20))];
+        let ids: Vec<i64> = best(hits.clone(), 3).iter().map(|h| h.0).collect();
+        assert_eq!(ids, vec![3, 2, 4], "ties go to the newer sound");
+        assert!(best(hits.clone(), 0).is_empty());
+        assert_eq!(best(hits, 99).len(), 4);
+        assert!(best(Vec::new(), 3).is_empty());
+    }
+
+    // ---- backfill ----
+
+    fn write_tone(path: &Path, seed: u32) {
+        // A short melody as a WAV via ffmpeg's tone generator: different `seed`, different pitch.
+        let freq = 300 + seed * 170;
+        let out = std::process::Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i"])
+            .arg(format!(
+                "aevalsrc=0.5*sin(2*PI*({freq}+{seed}*40*t)*t):d=2:s=8000"
+            ))
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_fingerprints_existing_sounds_and_is_idempotent() {
+        let pool = db::connect_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("originals")).unwrap();
+        let gate = tokio::sync::Semaphore::new(1);
+
+        // Empty library: nothing to do.
+        assert_eq!(
+            backfill(&pool, dir.path(), &gate).await.unwrap(),
+            Backfilled::default()
+        );
+
+        let with_file = add_sound(&pool, "tone", "t1", 1).await;
+        write_tone(&dir.path().join("originals/t1.mka"), 1);
+        let missing = add_sound(&pool, "gone", "t2", 1).await; // no file on disk
+        let report = backfill(&pool, dir.path(), &gate).await.unwrap();
+        assert_eq!(
+            report,
+            Backfilled {
+                done: 1,
+                missing: 1,
+                failed: 0
+            }
+        );
+
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT sound_id, landmarks FROM fingerprints ORDER BY sound_id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, with_file);
+        assert!(!rows[0].1.is_empty());
+        assert_eq!(rows[1].0, missing);
+        assert!(rows[1].1.is_empty(), "stored empty so it is not retried");
+
+        // A second pass has nothing left to do.
+        assert_eq!(
+            backfill(&pool, dir.path(), &gate).await.unwrap(),
+            Backfilled::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn backfill_recomputes_outdated_versions_and_skips_current_ones() {
+        let pool = db::connect_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("originals")).unwrap();
+        let id = add_sound(&pool, "tone", "t1", 1).await;
+        write_tone(&dir.path().join("originals/t1.mka"), 2);
+        let gate = tokio::sync::Semaphore::new(1);
+        backfill(&pool, dir.path(), &gate).await.unwrap();
+
+        sqlx::query("UPDATE fingerprints SET version = version - 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let report = backfill(&pool, dir.path(), &gate).await.unwrap();
+        assert_eq!(report.done, 1, "an old version is recomputed");
+        let (v,): (i64,) = sqlx::query_as("SELECT version FROM fingerprints WHERE sound_id = ?")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(v, fingerprint::VERSION as i64);
+    }
+
+    #[tokio::test]
+    async fn backfill_survives_a_corrupt_file_and_does_not_loop() {
+        let pool = db::connect_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("originals")).unwrap();
+        add_sound(&pool, "broken", "t1", 1).await;
+        std::fs::write(dir.path().join("originals/t1.mka"), "not audio").unwrap();
+        add_sound(&pool, "fine", "t2", 1).await;
+        write_tone(&dir.path().join("originals/t2.mka"), 3);
+        let gate = tokio::sync::Semaphore::new(1);
+        let report = backfill(&pool, dir.path(), &gate).await.unwrap();
+        assert_eq!(
+            report,
+            Backfilled {
+                done: 1,
+                missing: 0,
+                failed: 1
+            }
+        );
+        // The broken one has no row, so it is tried again next time.
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM fingerprints")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[tokio::test]
+    async fn backfill_waits_for_a_permit() {
+        let pool = db::connect_memory().await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        add_sound(&pool, "gone", "t1", 1).await;
+        let gate = Arc::new(tokio::sync::Semaphore::new(0)); // no free slot
+        let (pool2, path, gate2) = (pool.clone(), dir.path().to_path_buf(), gate.clone());
+        let task = tokio::spawn(async move { backfill(&pool2, &path, &gate2).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!task.is_finished(), "blocked while the queue is full");
+        gate.add_permits(1);
+        assert_eq!(task.await.unwrap().unwrap().missing, 1);
+    }
+
+    // ---- sounds waiting for a decision ----
+
+    #[tokio::test]
+    async fn a_waiting_sound_round_trips() {
+        let pool = db::connect_memory().await.unwrap();
+        let labels = parse_labels("bruh moment #bruh #classic").unwrap();
+        let fp = fake(1, 25);
+        let id = hold(&pool, &new_pending(&labels, "src1", 42, &fp))
+            .await
+            .unwrap()
+            .unwrap();
+        let got = claim(&pool, id, 42).await.unwrap().unwrap();
+        assert_eq!(got.labels(), labels);
+        assert_eq!(got.fingerprint().unwrap(), fp);
+        assert_eq!(
+            (got.chat_id, got.message_id, got.original_bytes),
+            (42, 77, 500)
+        );
+        assert_eq!(got.source_unique_id, "src1");
+    }
+
+    #[tokio::test]
+    async fn only_the_owner_can_answer_and_only_once() {
+        let pool = db::connect_memory().await.unwrap();
+        let labels = parse_labels("x").unwrap();
+        let id = hold(&pool, &new_pending(&labels, "s", 42, &[]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(claim(&pool, id, 7).await.unwrap().is_none(), "someone else");
+        assert!(
+            claim(&pool, id + 1, 42).await.unwrap().is_none(),
+            "another id"
+        );
+        assert!(claim(&pool, id, 42).await.unwrap().is_some(), "the owner");
+        assert!(
+            claim(&pool, id, 42).await.unwrap().is_none(),
+            "a second tap"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_simultaneous_taps_give_it_to_exactly_one() {
+        let pool = db::connect_memory().await.unwrap();
+        let labels = parse_labels("x").unwrap();
+        let id = hold(&pool, &new_pending(&labels, "s", 42, &[]))
+            .await
+            .unwrap()
+            .unwrap();
+        let (a, b) = tokio::join!(claim(&pool, id, 42), claim(&pool, id, 42));
+        assert_eq!(
+            [a.unwrap().is_some(), b.unwrap().is_some()]
+                .iter()
+                .filter(|x| **x)
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_file_cannot_wait_twice() {
+        let pool = db::connect_memory().await.unwrap();
+        let labels = parse_labels("x").unwrap();
+        assert!(
+            hold(&pool, &new_pending(&labels, "dup", 1, &[]))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            hold(&pool, &new_pending(&labels, "dup", 2, &[]))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(is_pending(&pool, "dup").await.unwrap());
+        assert!(!is_pending(&pool, "other").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn counts_and_bytes_follow_the_waiting_rows() {
+        let pool = db::connect_memory().await.unwrap();
+        let labels = parse_labels("x").unwrap();
+        assert_eq!(pending_count(&pool, 1).await.unwrap(), 0);
+        assert_eq!(pending_bytes(&pool).await.unwrap(), 0);
+        let a = hold(&pool, &new_pending(&labels, "a", 1, &[]))
+            .await
+            .unwrap()
+            .unwrap();
+        hold(&pool, &new_pending(&labels, "b", 1, &[]))
+            .await
+            .unwrap()
+            .unwrap();
+        hold(&pool, &new_pending(&labels, "c", 2, &[]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending_count(&pool, 1).await.unwrap(), 2);
+        assert_eq!(pending_count(&pool, 2).await.unwrap(), 1);
+        assert_eq!(pending_bytes(&pool).await.unwrap(), 1500);
+        claim(&pool, a, 1).await.unwrap();
+        assert_eq!(pending_count(&pool, 1).await.unwrap(), 1);
+        assert_eq!(pending_bytes(&pool).await.unwrap(), 1000);
+        let mut ids = pending_ids(&pool).await.unwrap();
+        ids.sort();
+        assert_eq!(ids, vec!["b", "c"]);
+    }
+
+    #[tokio::test]
+    async fn only_old_rows_expire() {
+        let pool = db::connect_memory().await.unwrap();
+        let labels = parse_labels("x").unwrap();
+        hold(&pool, &new_pending(&labels, "fresh", 1, &[]))
+            .await
+            .unwrap();
+        hold(&pool, &new_pending(&labels, "stale", 1, &[]))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE pending_sounds SET created_at = datetime('now', '-25 hours') WHERE source_unique_id = 'stale'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let gone = take_expired(&pool, PENDING_TTL_SECS).await.unwrap();
+        assert_eq!(
+            gone.iter()
+                .map(|p| p.source_unique_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["stale"]
+        );
+        assert_eq!(pending_ids(&pool).await.unwrap(), vec!["fresh"]);
+        assert!(
+            take_expired(&pool, PENDING_TTL_SECS)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pending_files_live_in_their_own_folder() {
+        assert_eq!(pending_path("AgAD-x_1"), "pending/AgAD-x_1.mka");
+    }
+
+    // ---- button data and wording ----
+
+    #[test]
+    fn button_data_round_trips() {
+        for (choice, id) in [
+            (Choice::Keep, 1),
+            (Choice::Discard, 98765),
+            (Choice::Keep, i64::MAX),
+        ] {
+            assert_eq!(
+                parse_callback(&callback_data(choice, id)),
+                Some((choice, id))
+            );
+        }
+        assert!(callback_data(Choice::Keep, i64::MAX).len() <= 64);
+    }
+
+    #[test]
+    fn strange_button_data_is_refused() {
+        for bad in [
+            "",
+            "keep",
+            "keep:",
+            ":5",
+            "keep:-5",
+            "keep:+5",
+            "keep: 5",
+            "keep:5 ",
+            "keep:5:6",
+            "KEEP:5",
+            "keepp:5",
+            "drop:abc",
+            "drop:1.5",
+            "keep:99999999999999999999999",
+            "delete:5",
+            "keep:５",
+            "\0keep:5",
+        ] {
+            assert_eq!(parse_callback(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn closeness_has_three_levels() {
+        let at = |s| {
+            closeness(&Match {
+                aligned: 50,
+                similarity: s,
+            })
+        };
+        assert_eq!(at(1.0), "almost identical");
+        assert_eq!(at(0.6), "almost identical");
+        assert_eq!(at(0.59), "very similar");
+        assert_eq!(at(0.3), "very similar");
+        assert_eq!(at(0.1), "similar");
+    }
+
+    #[test]
+    fn captions_never_contain_the_rename_trigger() {
+        let m = Match {
+            aligned: 20,
+            similarity: 0.5,
+        };
+        let existing = existing_caption(12, "Vine boom", &m);
+        assert!(
+            existing.contains("#12")
+                && existing.contains("Vine boom")
+                && existing.contains("very similar")
+        );
+        for matches in [
+            vec![],
+            vec![(12, "Vine boom".to_string())],
+            vec![(1, "a".into()), (2, "b".into()), (3, "c".into())],
+        ] {
+            let q = question_caption(&matches);
+            assert!(!q.contains("sound #"), "{q}");
+            assert!(
+                q.contains("one person runs this bot"),
+                "the polite reminder: {q}"
+            );
+            assert!(q.chars().count() < 1024, "fits a Telegram caption");
+        }
+        assert!(!existing.contains("sound #"));
+    }
+
+    #[test]
+    fn the_question_names_what_it_resembles() {
+        let one = question_caption(&[(12, "Vine boom".to_string())]);
+        assert!(one.contains("#12 Vine boom"));
+        let many = question_caption(&[(1, "a".into()), (2, "b".into()), (3, "c".into())]);
+        assert!(
+            many.contains("#1, #2, #3") && many.contains("3 sounds above"),
+            "{many}"
+        );
+    }
+
+    #[test]
+    fn a_long_title_still_fits_a_caption() {
+        let long = "x".repeat(crate::text::MAX_TITLE_CHARS);
+        let q = question_caption(&[(123456789, long.clone())]);
+        assert!(q.chars().count() < 1024);
+        assert!(
+            existing_caption(123456789, &long, &Match::default())
+                .chars()
+                .count()
+                < 1024
+        );
+    }
+}

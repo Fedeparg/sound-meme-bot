@@ -6,6 +6,7 @@ mod fingerprint;
 mod health;
 mod jobs;
 mod media;
+mod similar;
 mod status;
 mod storage;
 mod text;
