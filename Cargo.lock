@@ -1958,6 +1958,7 @@ dependencies = [
  "teloxide",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]

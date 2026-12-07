@@ -2,10 +2,13 @@ mod bot;
 mod commands;
 mod config;
 mod db;
+#[cfg(test)]
+mod fake_telegram;
 mod fingerprint;
 mod health;
 mod jobs;
 mod media;
+mod offer;
 mod similar;
 mod status;
 mod storage;
@@ -102,6 +105,7 @@ async fn main() -> anyhow::Result<()> {
         // Which result someone picked. Telegram only sends these with
         // BotFather's /setinlinefeedback turned on (see docs/botfather.md).
         .branch(Update::filter_chosen_inline_result().endpoint(bot::on_chosen))
+        .branch(Update::filter_callback_query().endpoint(offer::on_callback))
         .branch(
             Update::filter_message()
                 .filter(|m: Message| m.chat.is_private())
@@ -113,6 +117,9 @@ async fn main() -> anyhow::Result<()> {
                 )
                 .endpoint(bot::on_message),
         );
+
+    // Fingerprint old sounds and clean up unanswered questions, in the background.
+    offer::spawn_background(bot.clone(), state.clone());
 
     Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])

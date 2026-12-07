@@ -93,6 +93,11 @@ impl Config {
         self.data_dir.join("originals")
     }
 
+    /// New sounds waiting for their owner to say "keep" or "discard" (see offer.rs).
+    pub fn pending_dir(&self) -> PathBuf {
+        self.data_dir.join("pending")
+    }
+
     pub fn database_path(&self) -> PathBuf {
         self.data_dir.join("sounds.db")
     }

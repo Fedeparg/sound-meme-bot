@@ -217,6 +217,8 @@ pub async fn backfill(
 // ---------- sounds waiting for a decision ----------
 
 /// A new sound that resembles a saved one, waiting for "Keep mine" / "Discard".
+/// The full row; `id` and `created_at` are only read by tests so far.
+#[allow(dead_code)]
 #[derive(Debug, Clone, FromRow)]
 pub struct Pending {
     pub id: i64,
