@@ -4,6 +4,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # Started by the yt-dlp update workflow on its bump branch (GitHub doesn't
+  # run CI for PRs a workflow opens itself). Such runs never push an image.
+  workflow_dispatch:
 
 # A newer push to the same PR cancels the older run. Runs on main are never
 # cancelled, so an image publish can't be cut off halfway.

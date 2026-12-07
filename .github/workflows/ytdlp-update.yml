@@ -1,0 +1,107 @@
+# Daily: is there a newer yt-dlp than the Dockerfile's YTDLP_VERSION? If so,
+# open a PR that bumps it, start CI on it, and tell the owner on Telegram
+# through the NAS bot. Nothing merges by itself: the owner reviews and merges,
+# and the normal deploy takes it from there.
+#
+# Why this exists: YouTube changes often and an old yt-dlp stops working
+# within days. The bot also alerts when YouTube imports keep failing.
+name: yt-dlp update
+
+on:
+  schedule:
+    - cron: "17 6 * * *" # every day at 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the bump branch
+  pull-requests: write # open the PR
+  actions: write # start CI on the PR branch (see below)
+
+concurrency:
+  group: ytdlp-update
+  cancel-in-progress: false
+
+jobs:
+  check:
+    # Only on this repo's main branch (schedules always run on main).
+    if: github.repository == 'Fedeparg/sound-meme-bot' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    # For the NAS bot's token and chat id, which live in `production`.
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare versions
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          current="$(sed -n 's/^ARG YTDLP_VERSION=//p' Dockerfile)"
+          latest="$(gh api repos/yt-dlp/yt-dlp/releases/latest --jq .tag_name)"
+          # Both become part of a file and a branch name: accept only dates
+          # like 2026.12.06 (or 2026.12.06.1), nothing else.
+          re='^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$'
+          [[ "$current" =~ $re ]] || { echo "::error::Unexpected YTDLP_VERSION: $current"; exit 1; }
+          [[ "$latest" =~ $re ]] || { echo "::error::Unexpected yt-dlp release tag: $latest"; exit 1; }
+          newest="$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n1)"
+          branch="deps/yt-dlp-$latest"
+          if [ "$latest" = "$current" ] || [ "$newest" != "$latest" ]; then
+            echo "yt-dlp $current is the latest."
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          elif [ "$(gh pr list --head "$branch" --state all --json number --jq length)" != "0" ]; then
+            # Already proposed (open, merged or closed): don't nag again.
+            echo "A PR for yt-dlp $latest already exists."
+            echo "update=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "yt-dlp $latest is out (we have $current)."
+            echo "update=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "current=$current" >> "$GITHUB_OUTPUT"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Open the PR
+        id: pr
+        if: steps.v.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT: ${{ steps.v.outputs.current }}
+          LATEST: ${{ steps.v.outputs.latest }}
+          BRANCH: ${{ steps.v.outputs.branch }}
+        run: |
+          set -euo pipefail
+          sed -i "s/^ARG YTDLP_VERSION=.*/ARG YTDLP_VERSION=$LATEST/" Dockerfile
+          git diff --exit-code --quiet Dockerfile && { echo "::error::Dockerfile unchanged"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -am "Bump yt-dlp from $CURRENT to $LATEST"
+          git push origin "$BRANCH"
+          url="$(gh pr create --base main --head "$BRANCH" \
+            --title "Bump yt-dlp from $CURRENT to $LATEST" \
+            --body "Automatic daily check: yt-dlp [$LATEST](https://github.com/yt-dlp/yt-dlp/releases/tag/$LATEST) is out. This bumps \`YTDLP_VERSION\` in the Dockerfile; the build checks the binary against the release's \`SHA2-256SUMS\`. Merge once CI is green to deploy it.")"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          # GitHub doesn't run workflows for pushes or PRs made with this
+          # job's own token, so the required checks would never appear.
+          # Starting CI by hand on the branch is allowed, and its checks land
+          # on the PR's commit. (Such runs never push an image or deploy.)
+          gh workflow run ci.yml --ref "$BRANCH"
+
+      - name: Tell the owner on Telegram
+        if: steps.pr.outputs.url != ''
+        env:
+          NOTIFY_BOT_TOKEN: ${{ secrets.NOTIFY_BOT_TOKEN }}
+          NOTIFY_CHAT_ID: ${{ vars.NOTIFY_CHAT_ID }}
+          LATEST: ${{ steps.v.outputs.latest }}
+          URL: ${{ steps.pr.outputs.url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NOTIFY_BOT_TOKEN:-}" ] || [ -z "${NOTIFY_CHAT_ID:-}" ]; then
+            echo "::warning::NOTIFY_BOT_TOKEN or NOTIFY_CHAT_ID not set: no Telegram message."
+            exit 0
+          fi
+          # --form-string sends the values as plain text (no @file tricks).
+          curl -fsS -o /dev/null "https://api.telegram.org/bot${NOTIFY_BOT_TOKEN}/sendMessage" \
+            --form-string "chat_id=${NOTIFY_CHAT_ID}" \
+            --form-string "text=🔄 Sound bot: yt-dlp ${LATEST} is out. Merge the PR to update: ${URL}"

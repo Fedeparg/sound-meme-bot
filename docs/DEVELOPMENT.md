@@ -169,7 +169,16 @@ same video, start and end is stored once.
 
 **Keeping yt-dlp up to date.** YouTube changes often and yt-dlp releases fixes
 within days, so **an old yt-dlp stops working**. The bot then replies with the
-generic error and logs `yt-dlp failed: ...`. To bump it:
+generic error and logs `yt-dlp failed: ...`.
+
+This is mostly automatic. Every day, `.github/workflows/ytdlp-update.yml`
+compares the latest yt-dlp release with `YTDLP_VERSION`. When there's a newer
+one, it opens a PR that bumps it, starts CI on it, and sends you a Telegram
+message with the link through the NAS bot. It proposes each version once,
+even if you close the PR. Merge it to deploy. You can also run it by hand:
+Actions → yt-dlp update → Run workflow.
+
+To bump it by hand:
 
 1. Find the latest tag on <https://github.com/yt-dlp/yt-dlp/releases> (for
    example `2026.12.06`).
