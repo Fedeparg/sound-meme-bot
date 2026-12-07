@@ -1,6 +1,6 @@
 //! Usage events and what's built on them: the inline suggestions shown before
-//! you type anything (your recent sounds, then the popular ones) and the
-//! admin's `/stats`.
+//! you type anything (your 5 recent sounds, then 5 popular ones, refreshed by
+//! an hourly batch job) and the admin's `/stats`.
 //!
 //! Recording never fails the caller: a lost event is logged, never an error
 //! the user sees. Every event is also logged at `info`, so `docker logs`
@@ -9,16 +9,23 @@
 //! Functions take `now` (unix seconds) instead of reading the clock, so tests
 //! can place events in time.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{Arc, RwLock},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::Result;
 use sqlx::SqlitePool;
 
-use crate::{db::Sound, storage, text::truncate_chars};
+use crate::{
+    db::{self, Sound},
+    storage,
+    text::truncate_chars,
+};
 
-/// How many of your own recently sent sounds come first in inline mode.
-pub const RECENT_FIRST: i64 = 10;
 const DAY: i64 = 24 * 60 * 60;
+/// Events are kept this long: enough for recents, popularity and /stats.
+pub const KEEP_EVENTS_SECS: i64 = 30 * DAY;
 /// Longest `detail` kept (a failure reason is short; this guards the DB).
 const MAX_DETAIL_CHARS: usize = 200;
 
@@ -108,49 +115,169 @@ pub async fn record(pool: &SqlitePool, e: Event<'_>, at: i64) {
     }
 }
 
-/// What inline mode shows before anything is typed, one page at a time:
-/// 1. the sounds *you* sent most recently (up to [`RECENT_FIRST`]),
-/// 2. then the most sent sounds by everyone,
-/// 3. then the rest, newest first.
-///
-/// Sounds you sent long ago and deleted sounds drop to their natural place
-/// (deleted ones vanish: this reads from `sounds`).
-pub async fn suggestions(
-    pool: &SqlitePool,
-    user: i64,
-    limit: i64,
-    offset: i64,
-) -> Result<Vec<Sound>> {
-    Ok(sqlx::query_as(
-        "WITH mine AS (
-             SELECT sound_id, MAX(at) AS last FROM events
-             WHERE kind = 'sent' AND user_id = ?
-             GROUP BY sound_id ORDER BY last DESC, sound_id DESC LIMIT ?
-         ),
-         popular AS (
-             SELECT sound_id, COUNT(*) AS n FROM events
-             WHERE kind = 'sent' GROUP BY sound_id
-         )
-         SELECT s.* FROM sounds s
-         LEFT JOIN mine m ON m.sound_id = s.id
-         LEFT JOIN popular p ON p.sound_id = s.id
-         ORDER BY (m.last IS NULL), m.last DESC, COALESCE(p.n, 0) DESC, s.id DESC
-         LIMIT ? OFFSET ?",
-    )
-    .bind(user)
-    .bind(RECENT_FIRST)
-    .bind(limit)
-    .bind(offset)
-    .fetch_all(pool)
-    .await?)
+/// How many of your own recently sent sounds inline mode shows first.
+pub const RECENT: usize = 5;
+/// How many popular sounds follow them.
+pub const POPULAR: usize = 5;
+/// Most suggestions shown with nothing typed (topped up with the newest).
+pub const SUGGESTIONS: usize = RECENT + POPULAR;
+/// Popularity counts the sends in this window, ending at the latest send.
+pub const POPULAR_WINDOW_SECS: i64 = 8 * 60 * 60;
+/// How often the popular list is recomputed.
+pub const POPULAR_REFRESH: Duration = Duration::from_secs(60 * 60);
+
+/// The popular sound ids, most sent first. Recomputed in the background once
+/// an hour ([`spawn_hourly_jobs`]), so an inline query only reads a list
+/// in memory. Cloning shares the same list.
+#[derive(Clone, Default)]
+pub struct Popular(Arc<RwLock<Vec<i64>>>);
+
+impl Popular {
+    pub fn get(&self) -> Vec<i64> {
+        self.0.read().unwrap().clone()
+    }
+    fn set(&self, ids: Vec<i64>) {
+        *self.0.write().unwrap() = ids;
+    }
 }
 
-/// Counts for one kind of event over the last day, week and all time.
+/// The most sent sounds in the `window` seconds up to the **latest send**
+/// (not up to now). With no new sends the window doesn't move, so the list
+/// stays as it was, and it comes back the same after a restart.
+/// Deleted sounds are skipped.
+pub async fn top_sent(pool: &SqlitePool, window: i64, limit: usize) -> Result<Vec<i64>> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT e.sound_id FROM events e
+         JOIN sounds s ON s.id = e.sound_id
+         WHERE e.kind = 'sent'
+           AND e.at > (SELECT MAX(at) FROM events WHERE kind = 'sent') - ?
+         GROUP BY e.sound_id
+         ORDER BY COUNT(*) DESC, MAX(e.at) DESC
+         LIMIT ?",
+    )
+    .bind(window)
+    .bind(limit as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// Recompute the popular list now. On a DB error the old list stays.
+pub async fn refresh_popular(pool: &SqlitePool, popular: &Popular) {
+    match top_sent(pool, POPULAR_WINDOW_SECS, POPULAR).await {
+        Ok(ids) => {
+            log::info!("popular sounds: {ids:?}");
+            popular.set(ids);
+        }
+        Err(e) => log::warn!("could not refresh popular sounds: {e}"),
+    }
+}
+
+/// Delete events older than [`KEEP_EVENTS_SECS`], so the table can't grow
+/// forever. Returns how many were deleted.
+pub async fn prune(pool: &SqlitePool, now: i64) -> Result<u64> {
+    let gone = sqlx::query("DELETE FROM events WHERE at <= ?")
+        .bind(now - KEEP_EVENTS_SECS)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    Ok(gone)
+}
+
+/// The hourly batch job, run right away and then every [`POPULAR_REFRESH`]:
+/// prune old events, then recompute the popular list.
+pub fn spawn_hourly_jobs(pool: SqlitePool, popular: Popular) {
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(POPULAR_REFRESH);
+        loop {
+            every.tick().await; // the first tick is immediate
+            match prune(&pool, now()).await {
+                Ok(0) => {}
+                Ok(n) => log::info!("pruned {n} events older than 30 days"),
+                Err(e) => log::warn!("could not prune events: {e}"),
+            }
+            refresh_popular(&pool, &popular).await;
+        }
+    });
+}
+
+/// The sounds you sent most recently, newest first (sound ids). Reads only
+/// your own rows, through the `(user_id, kind, at)` index.
+async fn recent_sent(pool: &SqlitePool, user: i64, limit: usize) -> Result<Vec<i64>> {
+    let rows: Vec<(i64,)> = sqlx::query_as(
+        "SELECT sound_id FROM events
+         WHERE kind = 'sent' AND user_id = ?
+         GROUP BY sound_id ORDER BY MAX(at) DESC, sound_id DESC LIMIT ?",
+    )
+    .bind(user)
+    .bind(limit as i64)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| r.0).collect())
+}
+
+/// The sounds with these ids, in the same order; deleted ones are skipped.
+async fn sounds_by_ids(pool: &SqlitePool, ids: &[i64]) -> Result<Vec<Sound>> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    // One query for all of them: the ids travel as a JSON array. They're
+    // integers, so joining them can't inject anything.
+    let json = format!(
+        "[{}]",
+        ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+    );
+    let found: Vec<Sound> =
+        sqlx::query_as("SELECT * FROM sounds WHERE id IN (SELECT value FROM json_each(?))")
+            .bind(json)
+            .fetch_all(pool)
+            .await?;
+    Ok(ids
+        .iter()
+        .filter_map(|id| found.iter().find(|s| s.id == *id).cloned())
+        .collect())
+}
+
+/// What inline mode shows with nothing typed, in one short list:
+/// 1. up to [`RECENT`] sounds you sent most recently,
+/// 2. then up to [`POPULAR`] from the hourly popular list,
+/// 3. topped up with the newest sounds to [`SUGGESTIONS`] if that's fewer.
+///
+/// Every sound appears once.
+pub async fn suggestions(pool: &SqlitePool, popular: &Popular, user: i64) -> Result<Vec<Sound>> {
+    // Ask for a few extra recents in case some were deleted since.
+    let mut list = sounds_by_ids(pool, &recent_sent(pool, user, RECENT * 2).await?).await?;
+    list.truncate(RECENT);
+
+    let fresh: Vec<i64> = popular
+        .get()
+        .into_iter()
+        .filter(|id| !list.iter().any(|s| s.id == *id))
+        .take(POPULAR)
+        .collect();
+    list.extend(sounds_by_ids(pool, &fresh).await?);
+
+    if list.len() < SUGGESTIONS {
+        // Newest first; fetch enough to skip the ones already listed.
+        for s in db::search(pool, "", (SUGGESTIONS * 2) as i64, 0).await? {
+            if list.len() == SUGGESTIONS {
+                break;
+            }
+            if !list.iter().any(|l| l.id == s.id) {
+                list.push(s);
+            }
+        }
+    }
+    Ok(list)
+}
+
+/// Counts for one kind of event over the last day, week and 30 days (events
+/// older than that are pruned).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Counts {
     pub day: i64,
     pub week: i64,
-    pub all: i64,
+    pub month: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -175,16 +302,17 @@ pub struct Stats {
 }
 
 async fn counts(pool: &SqlitePool, kind: Kind, now: i64) -> Result<Counts> {
-    let (day, week, all): (i64, i64, i64) = sqlx::query_as(
+    let (day, week, month): (i64, i64, i64) = sqlx::query_as(
         "SELECT COALESCE(SUM(at > ?), 0), COALESCE(SUM(at > ?), 0), COUNT(*)
-         FROM events WHERE kind = ?",
+         FROM events WHERE kind = ? AND at > ?",
     )
     .bind(now - DAY)
     .bind(now - 7 * DAY)
     .bind(kind.as_str())
+    .bind(now - KEEP_EVENTS_SECS)
     .fetch_one(pool)
     .await?;
-    Ok(Counts { day, week, all })
+    Ok(Counts { day, week, month })
 }
 
 pub async fn stats(pool: &SqlitePool, now: i64) -> Result<Stats> {
@@ -246,8 +374,8 @@ pub fn format_stats(s: &Stats, limit_bytes: u64) -> String {
     let mut out = format!(
         "📊 Usage\n\n\
          Sounds: {} ({} of {}), from {} people\n\
-         Added: {} today · {} this week · {} in total\n\
-         Sent: {} today · {} this week · {} in total\n\
+         Added: {} today · {} this week · {} in 30 days\n\
+         Sent: {} today · {} this week · {} in 30 days\n\
          People sending this week: {}",
         s.sounds,
         storage::mb(s.bytes),
@@ -255,10 +383,10 @@ pub fn format_stats(s: &Stats, limit_bytes: u64) -> String {
         s.contributors,
         s.added.day,
         s.added.week,
-        s.added.all,
+        s.added.month,
         s.sent.day,
         s.sent.week,
-        s.sent.all,
+        s.sent.month,
         s.senders_week,
     );
     if !s.top_week.is_empty() {
@@ -319,112 +447,191 @@ mod tests {
         record(pool, Event::new(Kind::Sent, user).sound(sound), at).await;
     }
 
-    async fn suggested(pool: &SqlitePool, user: i64) -> Vec<String> {
-        titles(suggestions(pool, user, 100, 0).await.unwrap())
+    async fn suggested(pool: &SqlitePool, popular: &Popular, user: i64) -> Vec<String> {
+        titles(suggestions(pool, popular, user).await.unwrap())
+    }
+
+    /// A popular list as the hourly job would compute it right now.
+    async fn popular_now(pool: &SqlitePool) -> Popular {
+        let p = Popular::default();
+        refresh_popular(pool, &p).await;
+        p
     }
 
     fn titles(v: Vec<Sound>) -> Vec<String> {
         v.into_iter().map(|s| s.title).collect()
     }
 
+    fn names(ids: &[i64]) -> Vec<String> {
+        ids.iter().map(|i| format!("s{i}")).collect()
+    }
+
     #[tokio::test]
-    async fn with_no_history_suggestions_are_newest_first() {
+    async fn with_no_history_suggestions_are_the_newest_ten() {
+        let pool = with_sounds(12).await;
+        let got = suggested(&pool, &Popular::default(), ME).await;
+        assert_eq!(got, names(&[12, 11, 10, 9, 8, 7, 6, 5, 4, 3]));
+    }
+
+    #[tokio::test]
+    async fn a_small_library_shows_everything_once() {
         let pool = with_sounds(3).await;
-        assert_eq!(suggested(&pool, ME).await, ["s3", "s2", "s1"]);
+        send(&pool, ME, 2, NOW).await;
+        let got = suggested(&pool, &popular_now(&pool).await, ME).await;
+        assert_eq!(
+            got,
+            names(&[2, 3, 1]),
+            "s2 is recent (and popular: listed once)"
+        );
     }
 
     #[tokio::test]
-    async fn your_most_recent_sends_come_first() {
-        let pool = with_sounds(4).await;
-        send(&pool, ME, 1, NOW - 10).await;
-        send(&pool, ME, 2, NOW - 5).await;
-        send(&pool, ME, 1, NOW - 1).await; // s1 again, now the most recent
-        let got = suggested(&pool, ME).await;
-        assert_eq!(&got[..2], ["s1", "s2"]);
+    async fn your_five_latest_sends_come_first() {
+        let pool = with_sounds(20).await;
+        for (i, sound) in [1, 2, 3, 4, 5, 6, 7].iter().enumerate() {
+            send(&pool, ME, *sound, NOW + i as i64).await;
+        }
+        send(&pool, ME, 2, NOW + 100).await; // s2 again: now the latest
+        let got = suggested(&pool, &Popular::default(), ME).await;
+        assert_eq!(got[..RECENT], names(&[2, 7, 6, 5, 4]));
+        assert_eq!(got.len(), SUGGESTIONS);
     }
 
     #[tokio::test]
-    async fn popular_sounds_follow_your_recent_ones() {
-        let pool = with_sounds(5).await;
+    async fn popular_sounds_follow_and_the_rest_is_newest() {
+        let pool = with_sounds(20).await;
         send(&pool, ME, 1, NOW).await;
-        // Everyone else: s3 three times, s2 twice, s4 once.
-        for (sound, times) in [(3, 3), (2, 2), (4, 1)] {
+        // Everyone else: s3 three times, s2 twice, s4 once, s1 four times.
+        for (sound, times) in [(3, 3), (2, 2), (4, 1), (1, 4)] {
             for t in 0..times {
                 send(&pool, YOU, sound, NOW - 100 - t).await;
             }
         }
-        assert_eq!(suggested(&pool, ME).await, ["s1", "s3", "s2", "s4", "s5"]);
+        let got = suggested(&pool, &popular_now(&pool).await, ME).await;
+        // s1 is recent, so it isn't repeated among the popular ones.
+        assert_eq!(got, names(&[1, 3, 2, 4, 20, 19, 18, 17, 16, 15]));
     }
 
     #[tokio::test]
-    async fn someone_elses_recent_sends_are_only_popularity_for_you() {
-        let pool = with_sounds(3).await;
+    async fn at_most_five_popular_sounds() {
+        let pool = with_sounds(20).await;
+        for sound in 1..=8 {
+            for t in 0..sound {
+                send(&pool, YOU, sound, NOW - t).await;
+            }
+        }
+        let p = popular_now(&pool).await;
+        assert_eq!(p.get(), [8, 7, 6, 5, 4]);
+        let got = suggested(&pool, &p, ME).await;
+        assert_eq!(got[..POPULAR], names(&[8, 7, 6, 5, 4]));
+        assert_eq!(got[POPULAR..], names(&[20, 19, 18, 17, 16]));
+    }
+
+    #[tokio::test]
+    async fn popular_is_a_snapshot_until_the_next_refresh() {
+        let pool = with_sounds(5).await;
         send(&pool, YOU, 1, NOW).await;
-        assert_eq!(suggested(&pool, YOU).await[0], "s1");
-        // For me, s1 is popular (1 send) so it beats the unsent ones.
-        assert_eq!(suggested(&pool, ME).await, ["s1", "s3", "s2"]);
-    }
-
-    #[tokio::test]
-    async fn your_sends_count_toward_popularity_too() {
-        let pool = with_sounds(3).await;
-        send(&pool, ME, 2, NOW).await;
-        assert_eq!(suggested(&pool, YOU).await[0], "s2");
-    }
-
-    #[tokio::test]
-    async fn only_your_latest_recent_first_sounds_jump_the_queue() {
-        let n = RECENT_FIRST as usize + 3;
-        let pool = with_sounds(n + 2).await;
-        // I sent s1..=sN, one after another: sN is the most recent.
-        for i in 1..=n as i64 {
-            send(&pool, ME, i, NOW - 1000 + i).await;
+        let p = popular_now(&pool).await;
+        for t in 0..10 {
+            send(&pool, YOU, 2, NOW + 1 + t).await;
         }
-        // s1 is also very popular with someone else.
+        assert_eq!(p.get(), [1], "new sends wait for the hourly job");
+        refresh_popular(&pool, &p).await;
+        assert_eq!(p.get(), [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn popularity_counts_only_eight_hours_before_the_latest_send() {
+        let pool = with_sounds(5).await;
+        let hour = 60 * 60;
         for t in 0..5 {
-            send(&pool, YOU, 1, NOW - 5000 - t).await;
+            send(&pool, YOU, 1, NOW - 9 * hour - t).await; // old favourite
         }
-        let got = suggested(&pool, ME).await;
-        let recent: Vec<String> = (n - RECENT_FIRST as usize + 1..=n)
-            .rev()
-            .map(|i| format!("s{i}"))
-            .collect();
-        assert_eq!(got[..RECENT_FIRST as usize], recent[..]);
-        assert_eq!(
-            got[RECENT_FIRST as usize], "s1",
-            "then the most popular of the rest"
-        );
-        assert_eq!(got.len(), n + 2, "every sound still shows up once");
+        send(&pool, YOU, 2, NOW - hour).await;
+        send(&pool, YOU, 3, NOW).await;
+        let top = top_sent(&pool, POPULAR_WINDOW_SECS, POPULAR).await.unwrap();
+        assert_eq!(top, [3, 2], "s1's sends are outside the window");
     }
 
     #[tokio::test]
-    async fn deleted_sounds_drop_out_of_suggestions() {
+    async fn with_no_new_sends_the_popular_list_stays() {
+        let pool = with_sounds(5).await;
+        // The last sends were a week ago: the window ends there, not now.
+        let week = 7 * DAY;
+        send(&pool, YOU, 4, NOW - week).await;
+        send(&pool, YOU, 4, NOW - week - 1).await;
+        send(&pool, YOU, 5, NOW - week).await;
+        let top = top_sent(&pool, POPULAR_WINDOW_SECS, POPULAR).await.unwrap();
+        assert_eq!(top, [4, 5]);
+    }
+
+    #[tokio::test]
+    async fn equal_counts_rank_the_most_recently_sent_first() {
+        let pool = with_sounds(3).await;
+        send(&pool, YOU, 1, NOW - 10).await;
+        send(&pool, YOU, 2, NOW - 5).await;
+        send(&pool, YOU, 3, NOW - 7).await;
+        let top = top_sent(&pool, POPULAR_WINDOW_SECS, POPULAR).await.unwrap();
+        assert_eq!(top, [2, 3, 1]);
+    }
+
+    #[tokio::test]
+    async fn deleted_sounds_drop_out_of_everything() {
         let pool = with_sounds(3).await;
         send(&pool, ME, 2, NOW).await;
+        send(&pool, YOU, 3, NOW).await;
+        let p = popular_now(&pool).await;
         db::delete(&pool, 2).await.unwrap();
-        assert_eq!(suggested(&pool, ME).await, ["s3", "s1"]);
+        db::delete(&pool, 3).await.unwrap();
+        // Still in the old snapshot, but never shown.
+        assert_eq!(suggested(&pool, &p, ME).await, ["s1"]);
+        refresh_popular(&pool, &p).await;
+        assert!(p.get().is_empty(), "the next refresh forgets them");
     }
 
     #[tokio::test]
-    async fn suggestion_pages_cover_everything_once() {
-        let pool = with_sounds(7).await;
-        send(&pool, ME, 3, NOW).await;
-        send(&pool, YOU, 5, NOW).await;
-        let mut seen = Vec::new();
-        for offset in (0..10).step_by(3) {
-            seen.extend(titles(suggestions(&pool, ME, 3, offset).await.unwrap()));
+    async fn a_deleted_recent_sound_makes_room_for_an_older_one() {
+        let pool = with_sounds(10).await;
+        for sound in 1..=6 {
+            send(&pool, ME, sound, NOW + sound).await;
         }
-        assert_eq!(seen, suggested(&pool, ME).await);
-        let mut unique = seen.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), 7);
+        db::delete(&pool, 6).await.unwrap();
+        let got = suggested(&pool, &Popular::default(), ME).await;
+        assert_eq!(got[..RECENT], names(&[5, 4, 3, 2, 1]));
     }
 
     #[tokio::test]
     async fn suggestions_on_an_empty_library_are_empty() {
         let pool = with_sounds(0).await;
-        assert!(suggested(&pool, ME).await.is_empty());
+        assert!(
+            suggested(&pool, &popular_now(&pool).await, ME)
+                .await
+                .is_empty()
+        );
+        assert!(
+            top_sent(&pool, POPULAR_WINDOW_SECS, POPULAR)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_keeps_the_old_list() {
+        let pool = with_sounds(2).await;
+        send(&pool, YOU, 1, NOW).await;
+        let p = popular_now(&pool).await;
+        pool.close().await;
+        refresh_popular(&pool, &p).await;
+        assert_eq!(p.get(), [1]);
+    }
+
+    #[tokio::test]
+    async fn sounds_by_ids_keeps_the_order_and_skips_missing() {
+        let pool = with_sounds(4).await;
+        let got = sounds_by_ids(&pool, &[3, 99, 1, 4]).await.unwrap();
+        assert_eq!(titles(got), ["s3", "s1", "s4"]);
+        assert!(sounds_by_ids(&pool, &[]).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -493,7 +700,8 @@ mod tests {
         let hour = 60 * 60;
         send(&pool, ME, 1, NOW - hour).await; // today
         send(&pool, YOU, 1, NOW - 3 * DAY).await; // this week
-        send(&pool, YOU, 2, NOW - 30 * DAY).await; // long ago
+        send(&pool, YOU, 2, NOW - 20 * DAY).await; // this month
+        send(&pool, YOU, 2, NOW - 40 * DAY).await; // too old for any count
         record(
             &pool,
             Event::new(Kind::Added, ME).sound(3).ms(1000),
@@ -512,7 +720,7 @@ mod tests {
             Counts {
                 day: 1,
                 week: 2,
-                all: 3
+                month: 3
             }
         );
         assert_eq!(
@@ -520,7 +728,7 @@ mod tests {
             Counts {
                 day: 1,
                 week: 2,
-                all: 2
+                month: 2
             }
         );
         assert_eq!(s.senders_week, 2);
@@ -589,12 +797,12 @@ mod tests {
             added: Counts {
                 day: 1,
                 week: 5,
-                all: 12,
+                month: 12,
             },
             sent: Counts {
                 day: 9,
                 week: 40,
-                all: 300,
+                month: 300,
             },
             senders_week: 6,
             top_week: vec![(3, "bruh".into(), 20), (8, "vine boom".into(), 7)],
@@ -607,8 +815,8 @@ mod tests {
         let text = format_stats(&s, 1024 * 1024 * 1024);
         for line in [
             "Sounds: 12 (3.0 MB of 1024.0 MB), from 4 people",
-            "Added: 1 today · 5 this week · 12 in total",
-            "Sent: 9 today · 40 this week · 300 in total",
+            "Added: 1 today · 5 this week · 12 in 30 days",
+            "Sent: 9 today · 40 this week · 300 in 30 days",
             "People sending this week: 6",
             "1. #3 bruh: 20",
             "2. #8 vine boom: 7",
@@ -618,6 +826,31 @@ mod tests {
         ] {
             assert!(text.contains(line), "missing {line:?} in:\n{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn prune_deletes_only_events_older_than_30_days() {
+        let pool = with_sounds(1).await;
+        send(&pool, ME, 1, NOW - KEEP_EVENTS_SECS - 1).await; // too old
+        send(&pool, ME, 1, NOW - KEEP_EVENTS_SECS).await; // exactly 30 days: goes
+        send(&pool, ME, 1, NOW - KEEP_EVENTS_SECS + 1).await; // stays
+        send(&pool, ME, 1, NOW).await; // stays
+        assert_eq!(prune(&pool, NOW).await.unwrap(), 2);
+        assert_eq!(prune(&pool, NOW).await.unwrap(), 0, "nothing left to prune");
+        let (left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 2);
+    }
+
+    #[tokio::test]
+    async fn prune_never_touches_sounds() {
+        let pool = with_sounds(2).await;
+        send(&pool, ME, 1, NOW - 100 * DAY).await;
+        prune(&pool, NOW).await.unwrap();
+        assert!(db::get(&pool, 1).await.unwrap().is_some());
+        assert!(db::get(&pool, 2).await.unwrap().is_some());
     }
 
     #[test]

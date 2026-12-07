@@ -236,15 +236,23 @@ async fn enqueue(bot: TgBot, state: AppState, job: Job) -> HandlerResult {
 
 pub async fn on_inline(bot: TgBot, q: InlineQuery, state: AppState) -> HandlerResult {
     let offset = parse_offset(&q.offset);
-    // Nothing typed yet: your recent sounds, then the popular ones. Those
-    // differ per person, so Telegram must not cache them for everyone.
+    // Nothing typed yet: one short list of your recent sounds, then the
+    // popular ones (no further pages). It differs per person, so Telegram
+    // must not cache it for everyone.
     let personal = q.query.trim().is_empty();
-    let sounds = if personal {
-        usage::suggestions(&state.pool, q.from.id.0 as i64, INLINE_PAGE, offset).await?
+    let (sounds, next) = if personal {
+        let first_page = offset == 0;
+        let sounds = if first_page {
+            usage::suggestions(&state.pool, &state.popular, q.from.id.0 as i64).await?
+        } else {
+            vec![]
+        };
+        (sounds, String::new())
     } else {
-        db::search(&state.pool, &q.query, INLINE_PAGE, offset).await?
+        let sounds = db::search(&state.pool, &q.query, INLINE_PAGE, offset).await?;
+        let next = next_offset(offset, sounds.len(), INLINE_PAGE);
+        (sounds, next)
     };
-    let next = next_offset(offset, sounds.len(), INLINE_PAGE);
     let results = sounds.into_iter().map(|s| {
         InlineQueryResult::CachedVoice(InlineQueryResultCachedVoice::new(
             s.id.to_string(),

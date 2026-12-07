@@ -44,8 +44,9 @@ Tap a result and it's sent as a voice message, as if you'd recorded it.
 - Every word must match, in the title or the tags, in any order.
 - Case and accents don't matter: `cancion` finds `Canción`.
 - Newest sounds come first. Scroll the results to load more (50 at a time).
-- **With nothing typed**, you get the 10 sounds you sent most recently, then
-  the most sent sounds overall, then everything else, newest first.
+- **With nothing typed**, you get one short list: the 5 sounds you sent most
+  recently, then the 5 most sent by everyone in the last 8 hours (updated once
+  an hour), topped up with the newest sounds.
 
 ## Manage your sounds
 
@@ -152,13 +153,14 @@ youtu.be/ID?t=83                          → uses the link's own timestamp
 
 `/stats` (admin only) shows:
 - the library size and how many people added to it;
-- sounds added and sent today, this week and in total;
+- sounds added and sent today, this week and in the last 30 days;
 - how many people sent sounds this week, and this week's top 5;
 - average and slowest processing times, failures and their most common
   reasons, and files turned away (duplicates, queue limit).
 
 Sends are counted only with BotFather's `/setinlinefeedback` turned on
-([botfather.md](botfather.md#6-setinlinefeedback)).
+([botfather.md](botfather.md#6-setinlinefeedback)). Usage history is kept for
+30 days.
 
 ## A note for whoever runs the bot
 

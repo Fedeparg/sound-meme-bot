@@ -48,10 +48,17 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
 - **Usage events.** The `events` table gets one row per sound sent from
   inline mode (Telegram's `chosen_inline_result`, which needs
   `/setinlinefeedback`), sound added (with processing time and source), failure
-  (with the reason) and refusal (duplicate, queue limit). An empty inline query
-  ranks your 10 latest sends first, then sends by everyone, then newest, and is
-  answered with `is_personal`. `/stats` summarizes the table for the admin.
-  Recording never fails a request: errors are only logged.
+  (with the reason) and refusal (duplicate, queue limit). Recording never
+  fails a request: errors are only logged.
+- **Suggestions (empty inline query).** Your 5 latest sends (one indexed
+  lookup of your own rows), then 5 popular sounds, topped up with the newest:
+  one page of up to 10, answered with `is_personal`. The popular list is a
+  batch job: once an hour it counts the sends in the 8 hours up to the latest
+  send and keeps the top 5 in memory, so a query never aggregates history.
+  Ending the window at the latest send (not now) means that with no new sends
+  the list stays the same, even after a restart. The same hourly job deletes
+  events older than 30 days, so the table can't grow forever. `/stats` sums up
+  those 30 days for the admin.
 - **Logs.** Every event is also logged at `info` (`event sent user=… sound=…`),
   next to job errors and warnings. On the NAS: `docker logs sound-meme-bot-sound-meme-bot-1`.
   Set `RUST_LOG=debug` for more.
