@@ -70,8 +70,13 @@ const DECODE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Two clips count as "similar" when at least this many landmarks line up...
 pub const MIN_ALIGNED: u32 = 8;
-/// ...and they make up at least this share of the *smaller* clip's landmarks.
+/// ...and they make up at least this share of the *smaller* clip's landmarks...
 pub const MIN_SIMILARITY: f32 = 0.10;
+/// ...or there are at least this many: unrelated clips never got above 3
+/// aligned landmarks in 37,000 test pairs, so 24 is overwhelming evidence even
+/// when they are a small share. (Held notes and beeps repeat the same landmark
+/// over and over, which inflates the clip's size but not the matches.)
+pub const STRONG_ALIGNED: u32 = 24;
 /// Deltas within this many frames (±16 ms each) count as the same offset: the
 /// two copies may be cut a few samples apart.
 const OFFSET_TOLERANCE: i64 = 1;
@@ -308,11 +313,12 @@ pub struct Match {
 }
 
 impl Match {
-    /// Is this similar enough to warn the user? Needs both an absolute number
-    /// of aligned landmarks (so a 3-landmark clip cannot match by luck) and a
-    /// share of the smaller clip (so a long clip cannot match by sheer size).
+    /// Is this similar enough to warn the user? Always needs a minimum number
+    /// of aligned landmarks (so a 3-landmark clip cannot match by luck), and
+    /// then either a decent share of the smaller clip or an overwhelming count.
     pub fn is_similar(&self) -> bool {
-        self.aligned >= MIN_ALIGNED && self.similarity >= MIN_SIMILARITY
+        self.aligned >= MIN_ALIGNED
+            && (self.similarity >= MIN_SIMILARITY || self.aligned >= STRONG_ALIGNED)
     }
 }
 
@@ -900,7 +906,14 @@ mod tests {
             !at(MIN_ALIGNED - 1, 1.0),
             "too few landmarks, however similar"
         );
-        assert!(!at(500, MIN_SIMILARITY - 0.01), "big clip, tiny share");
+        assert!(
+            !at(STRONG_ALIGNED - 1, MIN_SIMILARITY - 0.01),
+            "big clip, tiny share, not enough landmarks"
+        );
+        assert!(
+            at(STRONG_ALIGNED, 0.01),
+            "a lot of aligned landmarks is enough, whatever the share"
+        );
         assert!(at(500, 1.0));
     }
 
