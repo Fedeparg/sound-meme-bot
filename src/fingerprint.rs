@@ -95,88 +95,40 @@ fn frame_of(l: Landmark) -> u32 {
     l as u32
 }
 
-/// In-place radix-2 FFT of a fixed size, with its window, twiddle factors and
-/// bit-reversal table computed once. Written here (about 40 lines) rather than
-/// pulled in as a dependency; the tests check it against the textbook formula.
-struct Fft {
-    n: usize,
-    cos: Vec<f32>,
-    sin: Vec<f32>,
-    rev: Vec<usize>,
-}
-
-impl Fft {
-    /// `n` must be a power of two.
-    fn new(n: usize) -> Self {
-        assert!(n.is_power_of_two() && n >= 2, "FFT size must be 2^k");
-        let bits = n.trailing_zeros();
-        let tau = std::f64::consts::TAU;
-        Fft {
-            n,
-            cos: (0..n / 2)
-                .map(|k| (tau * k as f64 / n as f64).cos() as f32)
-                .collect(),
-            sin: (0..n / 2)
-                .map(|k| -(tau * k as f64 / n as f64).sin() as f32)
-                .collect(),
-            rev: (0..n)
-                .map(|i| i.reverse_bits() >> (usize::BITS - bits))
-                .collect(),
-        }
-    }
-
-    /// Forward transform of `re` + i·`im` (both of length `n`).
-    fn transform(&self, re: &mut [f32], im: &mut [f32]) {
-        assert!(re.len() == self.n && im.len() == self.n);
-        for (i, &j) in self.rev.iter().enumerate() {
-            if i < j {
-                re.swap(i, j);
-                im.swap(i, j);
-            }
-        }
-        let mut len = 2;
-        while len <= self.n {
-            let step = self.n / len;
-            for start in (0..self.n).step_by(len) {
-                for k in 0..len / 2 {
-                    let (wr, wi) = (self.cos[k * step], self.sin[k * step]);
-                    let (a, b) = (start + k, start + k + len / 2);
-                    let tr = re[b] * wr - im[b] * wi;
-                    let ti = re[b] * wi + im[b] * wr;
-                    re[b] = re[a] - tr;
-                    im[b] = im[a] - ti;
-                    re[a] += tr;
-                    im[a] += ti;
-                }
-            }
-            len *= 2;
-        }
-    }
+/// The Hann window of one frame.
+fn hann() -> Vec<f32> {
+    (0..FRAME)
+        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / FRAME as f64).cos() as f32)
+        .collect()
 }
 
 /// Magnitude spectrogram, frame-major: `frames × BINS` values. Amplitudes are
 /// scaled so a full-scale sine reads about 0.5 in its bin.
+///
+/// The transform is `realfft`'s real-input FFT: audio is real numbers, so it
+/// needs half the work of a general complex FFT, and the plan (twiddle
+/// factors, SIMD choice) is made once here and reused for every frame.
 pub fn spectrogram(samples: &[f32]) -> (Vec<f32>, usize) {
     if samples.len() < FRAME {
         return (Vec::new(), 0);
     }
     let frames = (samples.len() - FRAME) / HOP + 1;
-    let fft = Fft::new(FRAME);
-    let window: Vec<f32> = (0..FRAME)
-        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / FRAME as f64).cos() as f32)
-        .collect();
+    let fft = realfft::RealFftPlanner::<f32>::new().plan_fft_forward(FRAME);
+    let window = hann();
     let scale = 1.0 / (window.iter().sum::<f32>());
     let mut out = vec![0.0f32; frames * BINS];
-    let (mut re, mut im) = (vec![0.0f32; FRAME], vec![0.0f32; FRAME]);
-    for f in 0..frames {
+    let mut input = fft.make_input_vec();
+    let mut spectrum = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
+    for (f, row) in out.chunks_exact_mut(BINS).enumerate() {
         let chunk = &samples[f * HOP..f * HOP + FRAME];
-        for i in 0..FRAME {
-            re[i] = chunk[i] * window[i];
-            im[i] = 0.0;
+        for ((x, &s), &w) in input.iter_mut().zip(chunk).zip(&window) {
+            *x = s * w;
         }
-        fft.transform(&mut re, &mut im);
-        for b in 0..BINS {
-            out[f * BINS + b] = (re[b] * re[b] + im[b] * im[b]).sqrt() * scale;
+        fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch)
+            .expect("buffers come from the plan, so their sizes match");
+        for (m, c) in row.iter_mut().zip(&spectrum) {
+            *m = c.norm() * scale;
         }
     }
     (out, frames)
@@ -568,47 +520,32 @@ mod tests {
     }
 
     #[test]
-    fn fft_matches_the_textbook_formula() {
-        for n in [2usize, 4, 8, 64, 512] {
-            let mut rng = Rng(n as u64 + 7);
-            let x: Vec<f32> = (0..n).map(|_| rng.unit() * 2.0 - 1.0).collect();
-            let want = naive_dft(&x);
-            let (mut re, mut im) = (x.clone(), vec![0.0; n]);
-            Fft::new(n).transform(&mut re, &mut im);
-            for k in 0..n {
-                assert!((re[k] - want[k].0).abs() < 1e-3, "n={n} k={k} re");
-                assert!((im[k] - want[k].1).abs() < 1e-3, "n={n} k={k} im");
+    fn spectrogram_matches_the_textbook_formula() {
+        let mut rng = Rng(7);
+        let x: Vec<f32> = (0..FRAME + 3 * HOP)
+            .map(|_| rng.unit() * 2.0 - 1.0)
+            .collect();
+        let (spec, frames) = spectrogram(&x);
+        assert_eq!(frames, 4);
+        let window = hann();
+        let scale = 1.0 / window.iter().sum::<f32>();
+        for f in 0..frames {
+            let windowed: Vec<f32> = (0..FRAME).map(|i| x[f * HOP + i] * window[i]).collect();
+            let want = naive_dft(&windowed);
+            for b in 0..BINS {
+                let m = (want[b].0.hypot(want[b].1)) * scale;
+                assert!((spec[f * BINS + b] - m).abs() < 1e-4, "frame {f} bin {b}");
             }
         }
     }
 
     #[test]
-    fn fft_of_an_impulse_is_flat_and_of_a_constant_is_one_spike() {
-        let n = 16;
-        let fft = Fft::new(n);
-        let (mut re, mut im) = (vec![0.0; n], vec![0.0; n]);
-        re[0] = 1.0;
-        fft.transform(&mut re, &mut im);
-        assert!(re.iter().all(|v| (v - 1.0).abs() < 1e-6));
-        assert!(im.iter().all(|v| v.abs() < 1e-6));
-
-        let (mut re, mut im) = (vec![1.0; n], vec![0.0; n]);
-        fft.transform(&mut re, &mut im);
-        assert!((re[0] - n as f32).abs() < 1e-5);
-        assert!(re[1..].iter().chain(&im).all(|v| v.abs() < 1e-5));
-    }
-
-    #[test]
-    #[should_panic(expected = "FFT size must be 2^k")]
-    fn fft_refuses_sizes_that_are_not_powers_of_two() {
-        Fft::new(12);
-    }
-
-    #[test]
-    #[should_panic]
-    fn fft_refuses_a_buffer_of_the_wrong_length() {
-        let fft = Fft::new(8);
-        fft.transform(&mut [0.0; 4], &mut [0.0; 4]);
+    fn spectrogram_of_a_constant_is_one_spike_at_zero_frequency() {
+        let (spec, frames) = spectrogram(&vec![1.0; FRAME]);
+        assert_eq!(frames, 1);
+        assert!((spec[0] - 1.0).abs() < 1e-5, "DC reads 1.0: {}", spec[0]);
+        // The Hann window leaks a constant into the next bin only.
+        assert!(spec[2..].iter().all(|v| v.abs() < 1e-5));
     }
 
     // ---- spectrogram and peaks ----
