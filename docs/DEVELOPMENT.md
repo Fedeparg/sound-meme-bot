@@ -317,7 +317,9 @@ rest of the shutdown, so the `.running` marker is always removed and a deploy
 is never reported as a crash.
 
 Known limits: a job that panics (a bug) keeps its row until the next start,
-which retries it (and gives up after 3). Telegram doesn't say whether a voice
+which retries it (and gives up after 3). The retry cap can't tell which job
+killed the bot: a job running next to the culprit (`MAX_JOBS` is 2) loses an
+attempt each time too, and can be given up alongside it. Telegram doesn't say whether a voice
 upload cut off mid-request arrived, so a hard kill exactly then can leave one
 stray voice.
 
