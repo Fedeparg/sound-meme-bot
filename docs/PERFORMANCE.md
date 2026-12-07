@@ -18,8 +18,7 @@ cargo run --release --example perf -- media  <dir with audio files> 15   # PERF_
 | Media work per job (probe + original + voice), median wall | 114-183 ms | 84-150 ms (-27 to -31 ms) | 5 clips: wav 5 s, mp3 12 s, m4a 20 s, opus 8 s, mp4 6 s; 15 rounds |
 | Same, total CPU (user+sys incl. children) | 15.7 s | 13.5 s (-14%) | 5 clips x 20 rounds |
 | Processes spawned per job | 3 | 2 | ffprobe + ffmpeg (two outputs) |
-| Release binary | 10.2 MB | 8.0 MB (-22%) | `lto = true`, `codegen-units = 1` |
-| Clean release build (10 cores) | 48 s wall, 225 s CPU | 81 s wall, 198 s CPU | `time cargo build --release` |
+| Release binary | 10.2 MB | 8.0 MB with LTO; back to 10.5 MB without | LTO was tried, then dropped (see "Build speed") |
 | Inline search, 50k sounds, typical keystroke | 0.24-0.3 ms | unchanged | median of 200-300 queries |
 | Inline search, 50k, 2 words | 2.0-2.7 ms | unchanged | |
 | Inline search, 50k, no match (full scan) | 6 ms | unchanged | worst case |
@@ -30,7 +29,32 @@ cargo run --release --example perf -- media  <dir with audio files> 15   # PERF_
 ## Changes
 
 - **One ffmpeg run for original + voice** (`media::extract_original_and_voice`). Each process start costs about 30 ms of CPU. The voice used to be converted from the stored original in a third process. Voice notes resent by `file_id` still run only the single-output extraction. Side effect: a job that turns out to exceed the storage budget now converts the voice before the budget check; that is rare and cheap.
-- **Release profile**: LTO plus one codegen unit. `opt-level = "s"` gives 6.2 MB but scans were about 10% slower, so it was left out. The Docker image is dominated by the static ffmpeg, so the binary size is a minor concern.
+- **Release profile**: back to Rust's defaults (no LTO), only `strip = true`. LTO plus one codegen unit shrank the binary by 2.5 MB but made builds about 3x slower (below). `opt-level = "s"` gives 6.2 MB but scans were about 10% slower. The Docker image is dominated by the static ffmpeg, so the binary size is a minor concern.
+
+## Build speed (CI and deploys)
+
+Release builds on the same Mac, 10 cores. "Code-only" is what CI pays on almost
+every merge: dependencies come from the cache, only this crate is rebuilt.
+
+| Release setting | Clean build | Code-only rebuild | Binary |
+|---|---|---|---|
+| `lto = true`, `codegen-units = 1` | 94 s | 54 s | 8.0 MB |
+| `lto = "thin"`, `codegen-units = 1` | 72 s | 39 s | 8.6 MB |
+| `lto = "thin"`, 16 units | 53 s | 20 s | 10.6 MB |
+| **default (no LTO)** | 54 s | **16 s** | 10.5 MB |
+
+CI on GitHub's runners, one merge to `main`, before this change:
+
+| Step | Time |
+|---|---|
+| Tests job | 66-104 s, of which `apt-get install ffmpeg` 30-70 s and the tests ~10 s |
+| Docker job, started only after the tests | 78-100 s; 4.3 min when `Cargo.toml` changed |
+| Deploy on the NAS | ~45 s, 20 s of which is the "stayed up" check |
+
+What changed in `.github/workflows/ci.yml`:
+- ffmpeg is copied out of the `mwader/static-ffmpeg` image the Dockerfile uses instead of installed with `apt-get`: seconds instead of 30-70 s, and the tests run production's exact ffmpeg.
+- The Docker build runs alongside the tests instead of after them. On `main` it publishes `:<sha>` only; `:latest` moves in a small job once both pass. Deploys still wait for the whole workflow to be green.
+- Merges to `main` that only touch docs (`*.md`, `docs/`, `assets/`) skip CI: no image, no deploy.
 
 ## Measured and left alone
 

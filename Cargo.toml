@@ -19,8 +19,6 @@ serde_json = "1.0.157"
 [profile.release]
 # Smaller binary: drop debug symbols.
 strip = true
-# Optimize across crates (sqlx, teloxide, tokio...) and in one codegen unit:
-# the binary shrinks from 10.2 MB to 8.0 MB with the same speed. Costs a less
-# parallel build (see docs/PERFORMANCE.md).
-lto = true
-codegen-units = 1
+# No LTO on purpose: it only shrank the binary from 10.5 to 8.0 MB (the image
+# is mostly ffmpeg) and made every code-only rebuild ~3x slower, which every
+# CI run and deploy paid for (see docs/PERFORMANCE.md).
