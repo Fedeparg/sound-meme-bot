@@ -118,7 +118,6 @@ pub fn best(mut hits: Vec<(i64, Match)>, n: usize) -> Vec<(i64, Match)> {
 /// The reference search: compare `fp` with every stored fingerprint, in
 /// batches, on blocking threads. Slower than [`find_similar_ids`] (linear in
 /// the library) but trivially correct; the tests check the index against it.
-#[cfg_attr(not(test), allow(dead_code))]
 pub async fn find_similar_ids_scan(
     pool: &SqlitePool,
     fp: &[Landmark],
@@ -199,6 +198,18 @@ pub fn candidates(fp: &[Landmark], rows: &[(i64, i64, i64)]) -> Vec<(i64, u32)> 
     out
 }
 
+/// Index rows one check may read per saved sound before giving up on the
+/// index. The index is fast because each of a clip's hashes occurs in few
+/// saved sounds. When they occur in hundreds (a library full of near-copies of
+/// the same sounds) it returns more rows than a scan reads blobs: measured,
+/// reading a row costs about 1 µs and scanning a sound about 6 µs, so past
+/// ~2 rows per sound the scan wins. The check then falls back to the scan:
+/// the same answer, and at worst about 1.5x the time of the scan alone.
+const INDEX_ROWS_PER_SOUND: i64 = 2;
+/// ...and never fewer than this, so a tiny library does not fall back on a
+/// handful of rows.
+const MIN_INDEX_ROWS: i64 = 1_000;
+
 /// Ids and scores of the saved sounds that resemble `fp`, strongest first,
 /// at most `n`. Looks up the clip's hashes in `landmark_index`, votes
 /// ([`candidates`]), then runs the exact comparison on the few candidates.
@@ -209,6 +220,22 @@ pub async fn find_similar_ids(
     fp: &[Landmark],
     n: usize,
 ) -> Result<Vec<(i64, Match)>> {
+    // The newest id stands in for the library size (ids only grow).
+    let (newest,): (Option<i64>,) = sqlx::query_as("SELECT MAX(sound_id) FROM fingerprints")
+        .fetch_one(pool)
+        .await?;
+    let max_rows = (newest.unwrap_or(0) * INDEX_ROWS_PER_SOUND).max(MIN_INDEX_ROWS);
+    find_similar_ids_limited(pool, fp, n, max_rows as usize).await
+}
+
+/// [`find_similar_ids`] with the row limit as a parameter (so tests can reach
+/// the fallback without 40,000 rows).
+async fn find_similar_ids_limited(
+    pool: &SqlitePool,
+    fp: &[Landmark],
+    n: usize,
+    max_rows: usize,
+) -> Result<Vec<(i64, Match)>> {
     if fp.is_empty() {
         return Ok(Vec::new());
     }
@@ -216,11 +243,15 @@ pub async fn find_similar_ids(
     hashes.dedup(); // `fp` is sorted by hash, so equal hashes are adjacent
     let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
         "SELECT hash, sound_id, frame FROM landmark_index
-         WHERE hash IN (SELECT value FROM json_each(?))",
+         WHERE hash IN (SELECT value FROM json_each(?)) LIMIT ?",
     )
     .bind(json_ints(hashes.into_iter()))
+    .bind(max_rows as i64 + 1)
     .fetch_all(pool)
     .await?;
+    if rows.len() > max_rows {
+        return find_similar_ids_scan(pool, fp, n).await;
+    }
     let fp: Arc<[Landmark]> = fp.into();
     let voting = fp.clone();
     let ids: Vec<i64> = tokio::task::spawn_blocking(move || candidates(&voting, &rows))
@@ -785,6 +816,28 @@ mod tests {
             found_any >= 4,
             "the test must actually find things: {found_any}"
         );
+    }
+
+    #[tokio::test]
+    async fn too_many_index_rows_fall_back_to_the_scan_with_the_same_answer() {
+        let pool = db::connect_memory().await.unwrap();
+        // Ten near-copies of the same sound: each of the query's hashes is in all ten.
+        let base = crowded(1, 120, 3000);
+        for i in 0..10u32 {
+            let id = add_sound(&pool, "s", &format!("u{i}"), 1).await;
+            store_fingerprint(&pool, id, &shifted(&base, i))
+                .await
+                .unwrap();
+        }
+        let via_index = find_similar_ids_limited(&pool, &base, 5, 1_000_000)
+            .await
+            .unwrap();
+        // 1 row is far below what the lookup returns, so this takes the fallback.
+        let via_fallback = find_similar_ids_limited(&pool, &base, 5, 1).await.unwrap();
+        let by_scan = find_similar_ids_scan(&pool, &base, 5).await.unwrap();
+        assert_eq!(via_index.len(), 5);
+        assert_eq!(via_fallback, by_scan);
+        assert_eq!(via_index, by_scan);
     }
 
     #[test]
