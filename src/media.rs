@@ -40,8 +40,18 @@ fn parse_probe(out: &str) -> Result<Probe> {
     let mut duration = None;
     for line in out.lines() {
         match line.split_once('=') {
-            Some(("codec_name", v)) => codec = Some(v.trim().to_string()),
-            Some(("duration", v)) => duration = v.trim().parse::<f64>().ok(),
+            // First value wins: `-select_streams a:0` means only that stream should print.
+            Some(("codec_name", v)) if codec.is_none() && !v.trim().is_empty() => {
+                codec = Some(v.trim().to_string());
+            }
+            // "N/A", "inf" and "nan" all parse or fail oddly: only real, finite times count.
+            Some(("duration", v)) if duration.is_none() => {
+                duration = v
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|d| d.is_finite() && *d >= 0.0);
+            }
             _ => {}
         }
     }
@@ -109,6 +119,9 @@ async fn run(cmd: &mut Command) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    // ---- parse_probe / is_uncompressed (pure) ----
 
     #[test]
     fn parses_probe_output() {
@@ -123,15 +136,197 @@ mod tests {
         assert!(parse_probe("duration=1.0\n").is_err(), "no audio stream");
     }
 
-    // The tests below call the real ffmpeg (installed in CI too).
+    #[test]
+    fn probe_output_order_does_not_matter() {
+        let p = parse_probe("duration=2.5\ncodec_name=mp3\n").unwrap();
+        assert_eq!(
+            p,
+            Probe {
+                duration_secs: 2.5,
+                audio_codec: "mp3".into()
+            }
+        );
+    }
 
-    /// Make a test input with ffmpeg's built-in tone generator.
-    async fn make_input(dir: &Path, name: &str, extra: &[&str]) -> std::path::PathBuf {
+    #[test]
+    fn probe_output_with_crlf_and_padding() {
+        let p = parse_probe("codec_name=opus\r\nduration=0.5\r\n").unwrap();
+        assert_eq!(
+            p,
+            Probe {
+                duration_secs: 0.5,
+                audio_codec: "opus".into()
+            }
+        );
+        let p = parse_probe("  codec_name=opus  \n duration = 1\n");
+        // Keys with stray spaces are not ffprobe output: treated as unknown lines.
+        assert!(p.is_err());
+        let p = parse_probe("codec_name= opus \nduration= 1.5 \n").unwrap();
+        assert_eq!(p.audio_codec, "opus");
+        assert_eq!(p.duration_secs, 1.5);
+    }
+
+    #[test]
+    fn probe_output_without_trailing_newline() {
+        assert!(parse_probe("codec_name=aac\nduration=1").is_ok());
+    }
+
+    #[test]
+    fn probe_output_ignores_extra_and_unrelated_lines() {
+        let out = "something odd\n\nbit_rate=128000\ncodec_name=aac\nnot a pair\nduration=3.0\nfoo=bar=baz\n";
+        let p = parse_probe(out).unwrap();
+        assert_eq!(
+            p,
+            Probe {
+                duration_secs: 3.0,
+                audio_codec: "aac".into()
+            }
+        );
+    }
+
+    #[test]
+    fn probe_output_missing_duration_is_an_error() {
+        let e = parse_probe("codec_name=aac\n").unwrap_err().to_string();
+        assert!(e.contains("duration"), "{e}");
+    }
+
+    #[test]
+    fn probe_output_with_na_duration_is_an_error() {
+        // ffprobe prints N/A for streams it can't time (e.g. raw, truncated files).
+        let e = parse_probe("codec_name=aac\nduration=N/A\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("duration"), "{e}");
+    }
+
+    #[test]
+    fn probe_output_with_garbage_duration_is_an_error() {
+        for bad in ["", "abc", "1,5", "1.2.3", "--1"] {
+            assert!(
+                parse_probe(&format!("codec_name=aac\nduration={bad}\n")).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_output_with_non_finite_or_negative_duration_is_an_error() {
+        // "inf" and "NaN" parse as f64; NaN would sail past any `> max` length check.
+        for bad in ["inf", "-inf", "NaN", "nan", "-1.0", "-0.5"] {
+            assert!(
+                parse_probe(&format!("codec_name=aac\nduration={bad}\n")).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_output_accepts_zero_and_scientific_durations() {
+        assert_eq!(
+            parse_probe("codec_name=aac\nduration=0.000000\n")
+                .unwrap()
+                .duration_secs,
+            0.0
+        );
+        assert_eq!(
+            parse_probe("codec_name=aac\nduration=1e2\n")
+                .unwrap()
+                .duration_secs,
+            100.0
+        );
+    }
+
+    #[test]
+    fn probe_output_empty_or_blank_is_an_error() {
+        assert!(parse_probe("").is_err());
+        assert!(parse_probe("\n\n").is_err());
+    }
+
+    #[test]
+    fn probe_output_with_empty_codec_name_is_no_audio() {
+        let e = parse_probe("codec_name=\nduration=1.0\n")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("no audio"), "{e}");
+    }
+
+    #[test]
+    fn probe_output_with_several_codec_lines_uses_the_first() {
+        let p = parse_probe("codec_name=mp3\ncodec_name=aac\nduration=1.0\n").unwrap();
+        assert_eq!(p.audio_codec, "mp3");
+    }
+
+    #[test]
+    fn probe_output_with_several_duration_lines_uses_the_first() {
+        let p = parse_probe("codec_name=mp3\nduration=1.0\nduration=9.0\n").unwrap();
+        assert_eq!(p.duration_secs, 1.0);
+    }
+
+    #[test]
+    fn probe_keys_must_match_exactly() {
+        // "codec_name_extra" or "codec_type" must not be mistaken for the codec.
+        assert!(parse_probe("codec_type=audio\nduration=1.0\n").is_err());
+        assert!(parse_probe("codec_name_x=aac\nduration=1.0\n").is_err());
+        assert!(parse_probe("CODEC_NAME=aac\nduration=1.0\n").is_err());
+    }
+
+    #[test]
+    fn uncompressed_means_pcm_family() {
+        for c in ["pcm_s16le", "pcm_s24be", "pcm_f32le", "pcm_u8", "pcm_alaw"] {
+            assert!(is_uncompressed(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn compressed_or_odd_codecs_are_not_uncompressed() {
+        for c in [
+            "mp3",
+            "aac",
+            "opus",
+            "vorbis",
+            "flac",
+            "alac",
+            "wavpack",
+            "adpcm_ima_wav",
+            "",
+        ] {
+            assert!(!is_uncompressed(c), "{c:?}");
+        }
+        // ffprobe always prints lowercase; anything else is not trusted as PCM.
+        assert!(!is_uncompressed("PCM_S16LE"));
+        assert!(!is_uncompressed(" pcm_s16le"));
+        assert!(!is_uncompressed("pcm"), "needs the underscore");
+    }
+
+    // ---- real ffmpeg / ffprobe ----
+    // The tests below call the real binaries (installed in CI too).
+
+    /// Make a test input with ffmpeg's built-in tone generator (3 s by default).
+    async fn make_input(dir: &Path, name: &str, extra: &[&str]) -> PathBuf {
         let path = dir.join(name);
         run(Command::new("ffmpeg")
             .args(["-nostdin", "-y", "-v", "error"])
             .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=3"])
             .args(extra)
+            .arg(&path))
+        .await
+        .unwrap();
+        path
+    }
+
+    /// Like `make_input` but with no audio at all: a silent-film clip.
+    async fn make_video_only(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        run(Command::new("ffmpeg")
+            .args(["-nostdin", "-y", "-v", "error"])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=1",
+                "-c:v",
+                "ffv1",
+            ])
             .arg(&path))
         .await
         .unwrap();
@@ -153,6 +348,18 @@ mod tests {
         .await
         .unwrap();
         !out.trim().is_empty()
+    }
+
+    /// One stream property of the first audio stream, e.g. "channels" or "sample_rate".
+    async fn audio_prop(path: &Path, prop: &str) -> String {
+        run(Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "a:0"])
+            .args(["-show_entries", &format!("stream={prop}"), "-of", "csv=p=0"])
+            .arg(path))
+        .await
+        .unwrap()
+        .trim()
+        .to_string()
     }
 
     #[tokio::test]
@@ -194,6 +401,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mp3_is_copied_and_stays_mp3() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp3 = make_input(dir.path(), "in.mp3", &["-c:a", "libmp3lame", "-b:a", "64k"]).await;
+        let p = probe(&mp3).await.unwrap();
+        assert_eq!(p.audio_codec, "mp3");
+        assert!(!is_uncompressed(&p.audio_codec));
+
+        let original = dir.path().join("orig.mka");
+        extract_original(&mp3, &original, &p.audio_codec)
+            .await
+            .unwrap();
+        let o = probe(&original).await.unwrap();
+        assert_eq!(
+            o.audio_codec, "mp3",
+            "must not be re-encoded to something else"
+        );
+        assert!((o.duration_secs - p.duration_secs).abs() < 0.1);
+    }
+
+    #[tokio::test]
+    async fn flac_input_is_copied_as_flac() {
+        let dir = tempfile::tempdir().unwrap();
+        let flac = make_input(dir.path(), "in.flac", &[]).await;
+        let p = probe(&flac).await.unwrap();
+        assert_eq!(p.audio_codec, "flac");
+        let original = dir.path().join("orig.mka");
+        extract_original(&flac, &original, &p.audio_codec)
+            .await
+            .unwrap();
+        assert_eq!(probe(&original).await.unwrap().audio_codec, "flac");
+    }
+
+    #[tokio::test]
     async fn video_track_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
         // A tiny video with the tone as its audio track.
@@ -224,10 +464,254 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn voice_from_a_video_has_no_video_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mkv = make_input(
+            dir.path(),
+            "in.mkv",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x64:d=3",
+                "-c:a",
+                "libopus",
+                "-c:v",
+                "ffv1",
+            ],
+        )
+        .await;
+        let voice = dir.path().join("voice.ogg");
+        to_voice(&mkv, &voice).await.unwrap();
+        assert!(!has_video(&voice).await);
+        assert_eq!(probe(&voice).await.unwrap().audio_codec, "opus");
+    }
+
+    #[tokio::test]
+    async fn very_short_clip_survives_the_whole_pipeline() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = make_input(dir.path(), "tiny.wav", &["-t", "0.1"]).await;
+        let p = probe(&wav).await.unwrap();
+        assert!((p.duration_secs - 0.1).abs() < 0.02, "{}", p.duration_secs);
+
+        let original = dir.path().join("orig.mka");
+        extract_original(&wav, &original, &p.audio_codec)
+            .await
+            .unwrap();
+        let voice = dir.path().join("voice.ogg");
+        to_voice(&original, &voice).await.unwrap();
+        let v = probe(&voice).await.unwrap();
+        assert_eq!(v.audio_codec, "opus");
+        // Opus works in 20 ms frames, so allow a frame or two of padding.
+        assert!((v.duration_secs - 0.1).abs() < 0.1, "{}", v.duration_secs);
+    }
+
+    #[tokio::test]
+    async fn stereo_44k_input_becomes_mono_48k_voice() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = make_input(dir.path(), "st.wav", &["-ac", "2", "-ar", "44100"]).await;
+        assert_eq!(audio_prop(&wav, "channels").await, "2");
+        assert_eq!(audio_prop(&wav, "sample_rate").await, "44100");
+
+        let voice = dir.path().join("voice.ogg");
+        to_voice(&wav, &voice).await.unwrap();
+        assert_eq!(audio_prop(&voice, "channels").await, "1");
+        assert_eq!(audio_prop(&voice, "sample_rate").await, "48000");
+    }
+
+    #[tokio::test]
+    async fn stereo_is_kept_in_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = make_input(dir.path(), "st.wav", &["-ac", "2"]).await;
+        let original = dir.path().join("orig.mka");
+        extract_original(&wav, &original, "pcm_s16le")
+            .await
+            .unwrap();
+        assert_eq!(audio_prop(&original, "channels").await, "2");
+    }
+
+    #[tokio::test]
+    async fn only_the_first_audio_stream_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two tones in one file: 440 Hz (stream 0) and a second track.
+        let two = make_input(
+            dir.path(),
+            "two.mka",
+            &[
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=880:duration=3",
+                "-map",
+                "0:a",
+                "-map",
+                "1:a",
+            ],
+        )
+        .await;
+        let out = run(Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+            ])
+            .args(["-of", "csv=p=0"])
+            .arg(&two))
+        .await
+        .unwrap();
+        assert_eq!(
+            out.lines().count(),
+            2,
+            "setup should have two audio streams"
+        );
+
+        let p = probe(&two).await.unwrap();
+        let original = dir.path().join("orig.mka");
+        extract_original(&two, &original, &p.audio_codec)
+            .await
+            .unwrap();
+        let count = run(Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a",
+                "-show_entries",
+                "stream=index",
+            ])
+            .args(["-of", "csv=p=0"])
+            .arg(&original))
+        .await
+        .unwrap();
+        assert_eq!(count.lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn video_without_audio_is_an_error_everywhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let silent = make_video_only(dir.path(), "silent.mkv").await;
+        let e = probe(&silent).await.unwrap_err().to_string();
+        assert!(e.contains("no audio"), "{e}");
+
+        let original = dir.path().join("orig.mka");
+        assert!(extract_original(&silent, &original, "opus").await.is_err());
+        let voice = dir.path().join("voice.ogg");
+        assert!(to_voice(&silent, &voice).await.is_err());
+    }
+
+    #[tokio::test]
     async fn garbage_input_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
         let junk = dir.path().join("junk.bin");
         std::fs::write(&junk, b"definitely not audio").unwrap();
         assert!(probe(&junk).await.is_err());
+        assert!(
+            extract_original(&junk, &dir.path().join("o.mka"), "mp3")
+                .await
+                .is_err()
+        );
+        assert!(to_voice(&junk, &dir.path().join("v.ogg")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_file_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = dir.path().join("empty.mp3");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(probe(&empty).await.is_err());
+        assert!(
+            extract_original(&empty, &dir.path().join("o.mka"), "mp3")
+                .await
+                .is_err()
+        );
+        assert!(to_voice(&empty, &dir.path().join("v.ogg")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn truncated_file_does_not_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = make_input(dir.path(), "full.wav", &[]).await;
+        let bytes = std::fs::read(&wav).unwrap();
+        let cut = dir.path().join("cut.wav");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        // Either outcome is acceptable (ffmpeg may salvage the half); it must not hang or panic.
+        let _ = probe(&cut).await;
+    }
+
+    #[tokio::test]
+    async fn nonexistent_input_is_an_error_and_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("nope.wav");
+        assert!(probe(&missing).await.is_err());
+
+        let original = dir.path().join("orig.mka");
+        assert!(
+            extract_original(&missing, &original, "pcm_s16le")
+                .await
+                .is_err()
+        );
+        let voice = dir.path().join("voice.ogg");
+        assert!(to_voice(&missing, &voice).await.is_err());
+        assert!(!original.exists());
+        assert!(!voice.exists());
+    }
+
+    #[tokio::test]
+    async fn output_in_a_missing_folder_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = make_input(dir.path(), "in.wav", &[]).await;
+        let nowhere = dir.path().join("no/such/dir");
+        assert!(
+            extract_original(&wav, &nowhere.join("o.mka"), "pcm_s16le")
+                .await
+                .is_err()
+        );
+        assert!(to_voice(&wav, &nowhere.join("v.ogg")).await.is_err());
+        assert!(!nowhere.exists(), "must not create folders");
+    }
+
+    #[tokio::test]
+    async fn existing_output_is_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = make_input(dir.path(), "in.wav", &[]).await;
+        let voice = dir.path().join("voice.ogg");
+        std::fs::write(&voice, b"stale").unwrap();
+        to_voice(&wav, &voice).await.unwrap();
+        assert_eq!(probe(&voice).await.unwrap().audio_codec, "opus");
+    }
+
+    #[tokio::test]
+    async fn awkward_file_names_are_not_interpreted() {
+        let dir = tempfile::tempdir().unwrap();
+        let wav = make_input(dir.path(), "in.wav", &[]).await;
+        // Spaces, quotes, a shell metacharacter and non-ASCII.
+        let weird = dir.path().join("we ird 'name'; echo $HOME ñ 🎉.wav");
+        std::fs::copy(&wav, &weird).unwrap();
+        assert!(probe(&weird).await.is_ok());
+        let out = dir.path().join("o ut;.mka");
+        extract_original(&weird, &out, "pcm_s16le").await.unwrap();
+        assert!(out.exists());
+    }
+
+    #[tokio::test]
+    async fn a_missing_program_is_reported_as_not_installed() {
+        let e = run(&mut Command::new("definitely-not-a-real-program-xyz"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("could not start"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_failing_program_reports_its_stderr() {
+        let e = run(Command::new("ffprobe").arg("/no/such/file.wav"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("ffprobe failed"), "{e}");
+        assert!(e.to_lowercase().contains("no such file"), "{e}");
     }
 }
