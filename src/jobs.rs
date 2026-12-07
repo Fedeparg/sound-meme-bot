@@ -26,7 +26,7 @@ use crate::{
     AppState, TgBot,
     config::Config,
     db::{self, NewSound},
-    media,
+    health, media,
     status::{Status, reply_params},
     storage,
     text::{self, Labels},
@@ -201,7 +201,11 @@ pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
 
         let started = std::time::Instant::now();
         let user = job.user.0 as i64;
-        match run(&bot, &state, &job, &mut status).await {
+        let result = run(&bot, &state, &job, &mut status).await;
+        if matches!(job.source, Source::YouTube(_)) {
+            track_ytdlp(&state, &result).await;
+        }
+        match result {
             Ok(id) => {
                 let ms = started.elapsed().as_millis() as i64;
                 let added = Event::new(Kind::Added, user).sound(id).ms(ms);
@@ -223,6 +227,22 @@ pub fn spawn(bot: TgBot, state: AppState, job: Job, slot: UserSlot) {
             }
         }
     });
+}
+
+/// Watch YouTube imports for signs that yt-dlp is outdated: alert the owner
+/// on the 3rd unrecognised yt-dlp failure in a row; any success resets it.
+/// Known failures ("private video", "too long") say nothing about yt-dlp.
+async fn track_ytdlp(state: &AppState, result: &Result<i64>) {
+    match result {
+        Ok(_) => state.ytdlp_streak.ok(),
+        Err(e) if e.downcast_ref::<youtube::YtdlpFailed>().is_some() => {
+            if state.ytdlp_streak.failed() {
+                let text = health::ytdlp_text(health::YTDLP_FAILURES_TO_ALERT);
+                storage::notify_owner(&state.cfg, &text).await;
+            }
+        }
+        Err(_) => {}
+    }
 }
 
 /// Process one job; returns the new sound's id.

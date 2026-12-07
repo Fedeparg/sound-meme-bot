@@ -21,4 +21,10 @@ services:
     # Don't let the bot hog the NAS: ffmpeg jobs are capped by MAX_JOBS too.
     cpus: 2
     mem_limit: 512m
+    # Same as mem_limit: no swap on top, so 512 MB is a hard cap. Going over
+    # gets a process killed, and the bot reports it through the NAS bot.
+    memswap_limit: 512m
     pids_limit: 256
+    # The bot shuts down cleanly on SIGINT (Ctrl-C), not on Docker's default
+    # SIGTERM. A clean stop matters: an unclean one is reported as a crash.
+    stop_signal: SIGINT

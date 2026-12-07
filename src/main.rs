@@ -2,6 +2,7 @@ mod bot;
 mod commands;
 mod config;
 mod db;
+mod health;
 mod jobs;
 mod media;
 mod status;
@@ -36,6 +37,8 @@ pub struct AppState {
     pub save_lock: Arc<tokio::sync::Mutex<()>>,
     /// The popular sounds, recomputed hourly in the background.
     pub popular: usage::Popular,
+    /// Unrecognised yt-dlp failures in a row (alerts the owner at 3).
+    pub ytdlp_streak: health::YtdlpStreak,
 }
 
 #[tokio::main]
@@ -55,6 +58,10 @@ async fn main() -> anyhow::Result<()> {
                 cfg.data_dir.display()
             )
         })?;
+    // Did the last run end cleanly? If not (crash, out of memory, power cut),
+    // tell the owner. Then mark this run as running.
+    let unclean = health::mark_running(&cfg.data_dir)
+        .with_context(|| format!("can't write to {}", cfg.data_dir.display()))?;
     // Leftovers from a crash mid-job are useless: start with an empty scratch dir.
     let _ = tokio::fs::remove_dir_all(cfg.work_dir()).await;
     let pool = db::connect(&cfg.database_path()).await?;
@@ -66,7 +73,14 @@ async fn main() -> anyhow::Result<()> {
         activity: ChatActivity::default(),
         save_lock: Arc::default(),
         popular: usage::Popular::default(),
+        ytdlp_streak: health::YtdlpStreak::default(),
     };
+    let data_dir = state.cfg.data_dir.clone();
+    if unclean {
+        log::warn!("the previous run did not stop cleanly");
+        storage::notify_owner(&state.cfg, health::UNCLEAN_RESTART_TEXT).await;
+    }
+    health::spawn_oom_watch(state.cfg.clone());
 
     // teloxide's default client gives every request 17 s in total, including
     // file downloads; a 20 MB file on a slow uplink needs longer.
@@ -106,5 +120,8 @@ async fn main() -> anyhow::Result<()> {
         .build()
         .dispatch()
         .await;
+    // Only reached on a clean stop (SIGINT: compose sets stop_signal to it).
+    health::mark_stopped(&data_dir);
+    log::info!("stopped cleanly");
     Ok(())
 }

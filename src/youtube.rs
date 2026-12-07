@@ -565,6 +565,19 @@ pub fn ytdlp_args(clip: &Clip, out_dir: &Path) -> Vec<OsString> {
     args
 }
 
+/// yt-dlp failed with an error we don't recognise (not "private video" and
+/// the like). Several of these in a row usually mean yt-dlp is outdated: see
+/// `health::YtdlpStreak`.
+#[derive(Debug)]
+pub struct YtdlpFailed(pub String);
+
+impl std::fmt::Display for YtdlpFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "yt-dlp failed: {}", self.0)
+    }
+}
+impl std::error::Error for YtdlpFailed {}
+
 /// Download just the clip's section into `work_dir`.
 pub async fn download(ytdlp: &Path, clip: &Clip, work_dir: &Path) -> Result<Downloaded> {
     let mut cmd = Command::new(ytdlp);
@@ -585,7 +598,7 @@ pub async fn download(ytdlp: &Path, clip: &Clip, work_dir: &Path) -> Result<Down
         log::info!("yt-dlp failed for {}: {}", clip.video_id, stderr.trim());
         return Err(match friendly_error(&stderr) {
             Some(msg) => user_err(msg),
-            None => anyhow::anyhow!("yt-dlp failed: {}", stderr.trim()),
+            None => YtdlpFailed(stderr.trim().to_string()).into(),
         });
     }
 
