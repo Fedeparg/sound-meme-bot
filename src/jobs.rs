@@ -278,7 +278,26 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
     let (cut, duration_secs) =
         plan_cut(span, probe.duration_secs, cfg.max_clip_seconds, advice).map_err(user_err)?;
     let original = work.path().join("original.mka");
-    media::extract_original(&input, &original, &probe.audio_codec, cut).await?;
+    // A voice message is resent by file_id (no upload); anything else needs an
+    // OGG/Opus version made. A slice is new audio, so it can't reuse the
+    // voice's file_id; a YouTube clip is never "already a voice".
+    let reuse_voice_id = match &job.source {
+        Source::Telegram {
+            file_id,
+            is_voice: true,
+            span: None,
+        } => Some(file_id.clone()),
+        _ => None,
+    };
+    let ogg = work.path().join("voice.ogg");
+    // One ffmpeg run writes the original and, when needed, the voice too:
+    // a separate run per output cost a whole extra process per job.
+    if reuse_voice_id.is_some() {
+        media::extract_original(&input, &original, &probe.audio_codec, cut).await?;
+    } else {
+        status.set("🎛️ Converting to a voice message…").await;
+        media::extract_original_and_voice(&input, &original, &ogg, &probe.audio_codec, cut).await?;
+    }
     let original_bytes = tokio::fs::metadata(&original).await?.len();
 
     // (Next feature: compute the acoustic fingerprint here and check for near-duplicates.)
@@ -292,19 +311,11 @@ async fn run(bot: &TgBot, state: &AppState, job: &Job, status: &mut Status) -> R
         ));
     }
 
-    // 4. Get a voice version on Telegram. A voice message is resent by file_id
-    //    (no upload); anything else is converted to OGG/Opus and uploaded.
-    //    A YouTube clip is never "already a voice": always converted.
-    let voice_input = match &job.source {
-        Source::Telegram {
-            file_id,
-            is_voice: true,
-            span: None, // a slice is new audio: it can't reuse the voice's file_id
-        } => InputFile::file_id(file_id.clone()),
-        _ => {
-            status.set("🎛️ Converting to a voice message…").await;
-            let ogg = work.path().join("voice.ogg");
-            media::to_voice(&original, &ogg).await?;
+    // 4. Get a voice version on Telegram: resend by file_id, or upload the
+    //    OGG/Opus made above.
+    let voice_input = match reuse_voice_id {
+        Some(file_id) => InputFile::file_id(file_id),
+        None => {
             status.set("📤 Uploading…").await;
             InputFile::file(ogg)
         }
