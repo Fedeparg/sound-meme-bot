@@ -142,17 +142,23 @@ their own cached layer. ffmpeg comes as prebuilt static binaries (not
 compiled), and the runtime is distroless: no shell, just glibc and CA
 certificates.
 
-YouTube support adds two prebuilt binaries (about 41 MB in total): the official
-standalone `yt-dlp_linux` (`_aarch64` on arm64), checked against the release's
+YouTube support adds two prebuilt pieces: the official yt-dlp release
+(`yt-dlp_linux.zip`, `_aarch64` on arm64), checked against the release's
 `SHA2-256SUMS`, and a **QuickJS-NG** JavaScript engine (~2.5 MB). Since late
 2025 yt-dlp may need JavaScript to get YouTube audio. Its default runtime, Deno,
 is about 130 MB; QuickJS-NG does the job in a single static file, selected by
 `/etc/yt-dlp.conf`. The bot first runs yt-dlp with `--no-js-runtimes` (2-3 s,
 ~125 MB) and only falls back to QuickJS (6-10 s, ~300 MB) when that fails in a
 way it doesn't recognise; the fallback is logged. See
-[PERFORMANCE.md](PERFORMANCE.md#youtube-import-memory). The standalone yt-dlp needs a writable `/tmp` (distroless
-has one) and nothing else; its cache goes to `/data/.cache`. Don't run the
-container with a read-only `/tmp`.
+[PERFORMANCE.md](PERFORMANCE.md#youtube-import-memory).
+
+The yt-dlp release is the unpacked ("onedir") build, installed in `/opt/yt-dlp`
+with a symlink at `/usr/local/bin/yt-dlp`: ~95 MB on disk instead of ~41 MB,
+but the single-file build unpacks the same ~90 MB of Python into `/tmp` on
+every run. Measured (arm64, `--version`): 746 ms and 86 MB written to `/tmp`
+for the single file, 299 ms and nothing for the unpacked one; a YouTube import
+peaked at 79 MiB for the container instead of 167 MiB. It works with a
+read-only root filesystem; its cache goes to `/data/.cache`.
 
 ## Configuration
 
