@@ -39,7 +39,7 @@ jobs:
       # of apt-get, and the tests run the exact ffmpeg that production runs.
       - name: Install ffmpeg
         run: |
-          FFMPEG_IMAGE="$(sed -n 's/^FROM \(mwader\/static-ffmpeg:[^ ]*\) AS ffmpeg$/\1/p' Dockerfile)"
+          FFMPEG_IMAGE="$(sed -n 's/^FROM \(mwader\/static-ffmpeg:[^ ]*\) AS ffmpeg-full$/\1/p' Dockerfile)"
           test -n "$FFMPEG_IMAGE" || { echo "::error::No ffmpeg image in the Dockerfile"; exit 1; }
           id="$(docker create "$FFMPEG_IMAGE")"
           sudo docker cp "$id:/ffmpeg" /usr/local/bin/ffmpeg
