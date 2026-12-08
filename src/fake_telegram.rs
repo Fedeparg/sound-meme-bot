@@ -50,6 +50,18 @@ pub async fn fake_telegram_with(
     failing: &'static [&'static str],
     files: HashMap<String, Vec<u8>>,
 ) -> Fake {
+    fake_telegram_holding(failing, files, None).await
+}
+
+/// Like [`fake_telegram_with`], but calls to `hold`'s method (any letter
+/// case) are recorded and then wait for a permit on its semaphore before
+/// answering: a test can keep the bot waiting on Telegram for as long as it
+/// needs, like a rate limit or a slow network would.
+pub async fn fake_telegram_holding(
+    failing: &'static [&'static str],
+    files: HashMap<String, Vec<u8>>,
+    hold: Option<(&'static str, Arc<tokio::sync::Semaphore>)>,
+) -> Fake {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let calls: Calls = Arc::default();
@@ -61,7 +73,8 @@ pub async fn fake_telegram_with(
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
-            let (log, files, voices) = (log.clone(), files.clone(), voices.clone());
+            let (log, files, voices, hold) =
+                (log.clone(), files.clone(), voices.clone(), hold.clone());
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 let mut chunk = [0u8; 4096];
@@ -126,6 +139,11 @@ pub async fn fake_telegram_with(
                 // teloxide sends names like "EditMessageCaption"; compare lowercase.
                 let method = path.rsplit('/').next().unwrap_or("").to_lowercase();
                 log.lock().unwrap().push((method.clone(), body.clone()));
+                if let Some((held, gate)) = &hold
+                    && held.to_lowercase() == method
+                {
+                    let _ = gate.acquire().await.map(|p| p.forget());
+                }
                 let (status, json) = if failing.iter().any(|f| f.to_lowercase() == method) {
                     (
                         "400 Bad Request",

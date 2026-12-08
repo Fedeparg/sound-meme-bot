@@ -531,6 +531,15 @@ async fn run(
     // Fingerprint it and look for saved sounds that sound the same. A
     // near-duplicate is not refused: the user sees both and chooses (below).
     let checked = offer::check(state, &original, have_pcm.then_some(pcm_path.as_path())).await;
+    // The heavy part (download, ffmpeg, fingerprint) is done. What's left is
+    // Telegram calls and a DB insert, and Telegram's limit of about one
+    // message per second per chat can make those wait a second or more each:
+    // free the slot now so the next job's ffmpeg can run meanwhile. The big
+    // files go first, so a job without a slot holds only its small outputs
+    // (the original and the voice).
+    let _ = tokio::fs::remove_file(&input).await;
+    let _ = tokio::fs::remove_file(&pcm_path).await;
+    drop(permit);
     if !checked.matches.is_empty() {
         offer::ensure_room(&state.pool, job.user).await?;
         offer::show_existing(bot, job.chat, job.message, &checked.matches).await;
@@ -620,9 +629,6 @@ async fn run(
             return Err(e);
         }
     };
-    // The heavy part is done: let the next queued job start now.
-    drop(permit);
-
     // 6. Final caption on the voice itself; the status message is no longer needed.
     //    The sound is already saved, so from here on failures are only logged:
     //    reporting "something went wrong" now would be wrong.
@@ -1618,6 +1624,108 @@ exit 0
                 .await
                 .unwrap();
         assert_eq!(empty, 1, "silence is stored as an empty fingerprint");
+    }
+
+    /// Run one upload job the way `spawn` does (row before, gone after).
+    async fn run_upload(
+        bot: &TgBot,
+        state: &AppState,
+        file: &str,
+        unique: &str,
+    ) -> Result<Option<i64>> {
+        let job = upload(file, unique, "a title");
+        let mut status = Status::post(
+            bot.clone(),
+            job.chat,
+            job.message,
+            state.activity.clone(),
+            "⏳",
+        )
+        .await
+        .unwrap();
+        let id = persist::insert(&state.pool, &job).await.unwrap().unwrap();
+        let result = run(bot, state, &job, &mut status, &Tracked::new(id)).await;
+        persist::delete(&state.pool, id).await.unwrap();
+        result
+    }
+
+    /// Wait (up to 10 s) until the fake has seen `n` calls to `method`.
+    async fn wait_for_calls(fake: &crate::fake_telegram::Fake, method: &str, n: usize) {
+        for _ in 0..1000 {
+            if fake.calls_to(method).len() >= n {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{method} was not called {n} times");
+    }
+
+    #[tokio::test]
+    async fn the_slot_is_free_while_the_job_waits_on_telegram() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("a.wav");
+        make_clip(&clip, "300+150*mod(floor(t*7)*5,11)");
+        let files = [("audio/a.wav".to_string(), std::fs::read(&clip).unwrap())].into();
+        // sendVoice answers only when the test says so: the job is stuck
+        // there, as it is behind Telegram's per-chat rate limit.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let fake = crate::fake_telegram::fake_telegram_holding(
+            &[],
+            files,
+            Some(("sendVoice", gate.clone())),
+        )
+        .await;
+        let bot = bot_for(&fake);
+        let state = state_in(&dir.path().join("data"), "50").await;
+        let slots = state.queue.semaphore().available_permits();
+
+        let job = tokio::spawn({
+            let (bot, state) = (bot.clone(), state.clone());
+            async move { run_upload(&bot, &state, "a.wav", "ua").await }
+        });
+        wait_for_calls(&fake, "sendVoice", 1).await;
+
+        // Stuck on Telegram: its slot is already back for the next job, and
+        // the big files are gone from the scratch folder.
+        assert_eq!(state.queue.semaphore().available_permits(), slots);
+        let mut left: Vec<String> = std::fs::read_dir(state.cfg.work_dir())
+            .unwrap()
+            .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+            .map(|f| f.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["original.mka", "voice.ogg"]);
+
+        // Telegram answers: the job finishes and saves as usual.
+        gate.add_permits(1);
+        let id = job.await.unwrap().unwrap();
+        assert!(id.is_some(), "saved");
+        assert_eq!(state.queue.semaphore().available_permits(), slots);
+    }
+
+    #[tokio::test]
+    async fn a_job_failing_after_freeing_its_slot_does_not_free_it_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("a.wav");
+        make_clip(&clip, "300+150*mod(floor(t*7)*5,11)");
+        let files = [("audio/a.wav".to_string(), std::fs::read(&clip).unwrap())].into();
+        // The upload fails, after the slot was given back.
+        let fake = fake_telegram_with(&["sendVoice"], files).await;
+        let bot = bot_for(&fake);
+        let state = state_in(&dir.path().join("data"), "50").await;
+        let slots = state.queue.semaphore().available_permits();
+
+        assert!(run_upload(&bot, &state, "a.wav", "ua").await.is_err());
+        assert_eq!(
+            state.queue.semaphore().available_permits(),
+            slots,
+            "exactly the slots there were: none lost, none extra"
+        );
+        let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sounds")
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "nothing saved");
     }
 
     fn span(start_ms: u32, end_ms: u32) -> Option<Span> {
