@@ -165,7 +165,7 @@ All settings are environment variables. In production they live in GitHub's
 | `MAX_CLIP_SECONDS` | `20` | Longest clip accepted (uploads and YouTube) |
 | `YTDLP_PATH` | `yt-dlp` | The yt-dlp program for YouTube imports |
 | `MAX_JOBS` | `2` | Parallel downloads/conversions; the rest queue |
-| `WORK_DIR` | `DATA_DIR/tmp` | Scratch folder for jobs. compose.yaml sets `/work`, a 96 MB RAM disk (tmpfs), so downloads never touch the disk |
+| `WORK_DIR` | `DATA_DIR/tmp` | Scratch folder for jobs. compose.yaml sets `/work`, a 128 MB RAM disk (tmpfs), so downloads never touch the disk |
 | `RUST_LOG` | `info` | Log level |
 
 **Leaked token:** `/revoke` in BotFather, then update the `TELOXIDE_TOKEN`

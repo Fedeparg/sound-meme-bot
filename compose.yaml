@@ -16,10 +16,12 @@ services:
       WORK_DIR: /work
     # A RAM disk for job files. It counts against mem_limit only while files
     # are in it. Uploads are at most 20 MB (Telegram's limit for bots), so a
-    # job needs about 20-40 MB here at worst and MAX_JOBS=2 fits in 96 MB; a
-    # job that fills it fails cleanly ("no space") instead of using more RAM.
+    # converting job needs about 20-40 MB here at worst: 3 jobs (MAX_JOBS)
+    # fit in 128 MB, with room left for finished jobs that only hold their
+    # small outputs while they wait to send them. A job that fills it fails
+    # cleanly ("no space") instead of using more RAM.
     tmpfs:
-      - /work:size=96m,mode=1777
+      - /work:size=128m,mode=1777
     volumes:
       # Production: DATA_PATH is an absolute folder on the NAS (outside the
       # runner's throwaway workspace). Locally: ./data, which must be owned
