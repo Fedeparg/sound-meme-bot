@@ -515,6 +515,7 @@ fn starts_with_times(tokens: &[&str]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// What `download` hands back.
+#[derive(Debug)]
 pub struct Downloaded {
     pub path: PathBuf,
     /// The video's title, for sounds sent without one.
@@ -526,10 +527,26 @@ fn format_secs(ms: u32) -> String {
     format!("{}.{:03}", ms / 1000, ms % 1000)
 }
 
+/// Whether yt-dlp may run JavaScript to solve YouTube's challenge.
+///
+/// Solving it needs a JavaScript runtime (QuickJS in the image), and that
+/// step is the heaviest part of an import: measured on a 10 s clip, QuickJS
+/// alone peaks at ~210 MB (Deno and Node are no better), and the import takes
+/// 6-10 s. Without it, yt-dlp still gets the same best audio track in 2-3 s
+/// and ~125 MB, but YouTube may refuse or hide formats, and yt-dlp calls that
+/// path deprecated. So [`download`] tries without first and falls back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Js {
+    /// `--no-js-runtimes`: overrides the runtime set in /etc/yt-dlp.conf.
+    Off,
+    /// Whatever the config says (QuickJS in the image).
+    On,
+}
+
 /// The yt-dlp command line. A pure function so a test can check every argument.
 /// Only two things in here come from the user, both validated: the video ID
 /// (inside the URL) and the times (re-formatted from numbers).
-pub fn ytdlp_args(clip: &Clip, out_dir: &Path) -> Vec<OsString> {
+pub fn ytdlp_args(clip: &Clip, out_dir: &Path, js: Js) -> Vec<OsString> {
     let section = format!(
         "*{}-{}",
         format_secs(clip.start_ms),
@@ -557,6 +574,9 @@ pub fn ytdlp_args(clip: &Clip, out_dir: &Path) -> Vec<OsString> {
     // is in place, and --no-simulate makes that explicit.
     flags(&["--no-simulate", "--print", "after_move:%(title).200s"]);
     flags(&["--max-filesize", "50M", "--socket-timeout", "15"]);
+    if js == Js::Off {
+        flags(&["--no-js-runtimes"]);
+    }
     args.push("-o".into());
     args.push(output_template.into_os_string());
     // Everything after `--` is a URL, never an option.
@@ -578,10 +598,42 @@ impl std::fmt::Display for YtdlpFailed {
 }
 impl std::error::Error for YtdlpFailed {}
 
-/// Download just the clip's section into `work_dir`.
+/// Download just the clip's section into `work_dir`: first without
+/// JavaScript (light and fast), then with it if YouTube said no in a way we
+/// don't recognise (see [`Js`]). A failure we do recognise ("private video",
+/// a start past the end...) is the same either way, so it isn't retried.
 pub async fn download(ytdlp: &Path, clip: &Clip, work_dir: &Path) -> Result<Downloaded> {
+    match attempt(ytdlp, clip, work_dir, Js::Off).await {
+        Err(e) if e.downcast_ref::<YtdlpFailed>().is_some() => {
+            // Logged so we notice if YouTube starts requiring it for everything.
+            log::info!(
+                "yt-dlp without JavaScript failed for {}, retrying with it: {e}",
+                clip.video_id
+            );
+            remove_outputs(work_dir).await?;
+            attempt(ytdlp, clip, work_dir, Js::On).await
+        }
+        other => other,
+    }
+}
+
+/// Delete whatever the failed attempt wrote, so the retry's file is the only
+/// `clip.*` in the folder (see [`pick_output`]).
+async fn remove_outputs(work_dir: &Path) -> Result<()> {
+    let prefix = format!("{OUTPUT_STEM}.");
+    let mut dir = tokio::fs::read_dir(work_dir).await?;
+    while let Some(entry) = dir.next_entry().await? {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            tokio::fs::remove_file(entry.path()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// One yt-dlp run.
+async fn attempt(ytdlp: &Path, clip: &Clip, work_dir: &Path, js: Js) -> Result<Downloaded> {
     let mut cmd = Command::new(ytdlp);
-    cmd.args(ytdlp_args(clip, work_dir))
+    cmd.args(ytdlp_args(clip, work_dir, js))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1464,10 +1516,135 @@ mod tests {
         assert!(ClipError::BadLink.reply(20).contains("link"));
     }
 
+    // ---- download: without JavaScript first, then with it ----
+    //
+    // A fake yt-dlp (a shell script) that logs its arguments to `calls` and
+    // behaves as told, separately for runs with and without JavaScript:
+    // `ok`, `unknown` (an error we don't recognise), `private` (one we do), or
+    // `leftover` (writes a file, then fails with an unknown error).
+
+    #[cfg(unix)]
+    fn fake_ytdlp(dir: &Path, without_js: &str, with_js: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("calls");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$*" >> "{log}"
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+dir=$(dirname "$out")
+case " $* " in *" --no-js-runtimes "*) mode={without_js} ;; *) mode={with_js} ;; esac
+case $mode in
+  ok) printf x > "$dir/clip.webm"; echo "Fake title" ;;
+  leftover) printf x > "$dir/clip.m4a"; echo "ERROR: Requested format is not available" >&2; exit 1 ;;
+  unknown) echo "ERROR: Requested format is not available" >&2; exit 1 ;;
+  private) echo "ERROR: Private video. Sign in if you've been granted access" >&2; exit 1 ;;
+esac
+"#,
+            log = log.display()
+        );
+        let path = dir.join("yt-dlp");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    fn calls(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn a_clip() -> Clip {
+        Clip {
+            video_id: ID.to_string(),
+            start_ms: 43_000,
+            end_ms: 53_000,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn without_javascript_is_tried_first_and_is_enough() {
+        let (bin, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ytdlp = fake_ytdlp(bin.path(), "ok", "ok");
+        let got = download(&ytdlp, &a_clip(), work.path()).await.unwrap();
+        assert_eq!(got.path, work.path().join("clip.webm"));
+        assert_eq!(got.title, "Fake title");
+        let calls = calls(bin.path());
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert!(calls[0].contains("--no-js-runtimes"), "{calls:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unknown_failure_is_retried_with_javascript_in_a_clean_folder() {
+        let (bin, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ytdlp = fake_ytdlp(bin.path(), "leftover", "ok");
+        let got = download(&ytdlp, &a_clip(), work.path()).await.unwrap();
+        // Without the clean-up there would be two clip.* files and no answer.
+        assert_eq!(got.path, work.path().join("clip.webm"));
+        assert!(!work.path().join("clip.m4a").exists());
+        let calls = calls(bin.path());
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].contains("--no-js-runtimes"));
+        assert!(!calls[1].contains("--no-js-runtimes"), "{calls:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_recognised_failure_is_not_retried() {
+        let (bin, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ytdlp = fake_ytdlp(bin.path(), "private", "ok");
+        let e = download(&ytdlp, &a_clip(), work.path()).await.unwrap_err();
+        assert!(
+            e.downcast_ref::<crate::jobs::UserError>().is_some(),
+            "{e:#}"
+        );
+        assert!(e.to_string().contains("private"), "{e:#}");
+        assert_eq!(calls(bin.path()).len(), 1, "same answer either way");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failing_both_ways_is_an_unknown_ytdlp_failure() {
+        let (bin, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ytdlp = fake_ytdlp(bin.path(), "unknown", "unknown");
+        let e = download(&ytdlp, &a_clip(), work.path()).await.unwrap_err();
+        // Counted by the "yt-dlp looks broken" alert (health::YtdlpStreak).
+        assert!(e.downcast_ref::<YtdlpFailed>().is_some(), "{e:#}");
+        assert_eq!(calls(bin.path()).len(), 2);
+    }
+
+    #[test]
+    fn only_the_light_attempt_turns_javascript_off() {
+        let clip = Clip {
+            video_id: ID.to_string(),
+            start_ms: 0,
+            end_ms: 1_000,
+        };
+        let args = |js| -> Vec<String> {
+            ytdlp_args(&clip, Path::new("/w"), js)
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let off = args(Js::Off);
+        let flag = off.iter().position(|a| a == "--no-js-runtimes").unwrap();
+        let urls = off.iter().position(|a| a == "--").unwrap();
+        assert!(flag < urls, "an option, not a URL: {off:?}");
+        assert_eq!(off.iter().filter(|a| *a == "--no-js-runtimes").count(), 1);
+        assert!(!args(Js::On).iter().any(|a| a.contains("js-runtimes")));
+    }
+
     // ---- command construction ----
 
     fn args(clip: &Clip) -> Vec<String> {
-        ytdlp_args(clip, Path::new("/data/tmp/job1"))
+        ytdlp_args(clip, Path::new("/data/tmp/job1"), Js::On)
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()

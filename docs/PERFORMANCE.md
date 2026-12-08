@@ -153,6 +153,35 @@ Not built: a sorted array of packed (hash, sound, frame) held in memory (about
 2 ms), a MinHash pre-filter (a second approximation on top of one), and
 splitting the scan over the 2 CPUs (the scan is not what is slow any more).
 
+## YouTube import memory
+
+Measured on 2026-12-08 with the deployed binaries (yt-dlp 2026.12.06, QuickJS-NG
+0.18, static ffmpeg 8.0) in a container capped like production (512 MB,
+2 CPUs), on a 10 s clip of three videos. Peak memory per process, sampled
+every 50 ms; native arm64 and emulated amd64 agree within a few MB.
+
+| Process | With JavaScript (QuickJS) | Without (`--no-js-runtimes`) |
+|---|---|---|
+| QuickJS solving YouTube's challenge | ~213 MB | not run |
+| yt-dlp (Python) | 75-100 MB | ~82 MB |
+| ffmpeg (cutting the section) | ~43 MB | ~43 MB |
+| Time | 5.8-10.2 s | 2.2-2.9 s |
+| Audio track | Opus 251 | Opus 251 (the same) |
+
+- Deno (239 MB) and Node (222 MB) were no lighter than QuickJS: the size comes
+  from YouTube's script, not the engine. yt-dlp's cache didn't help either.
+- `qjs --memory-limit` can't be used: yt-dlp doesn't accept a wrapper script as
+  its runtime.
+- Two imports with JavaScript at once went over the 512 MB cap and the kernel
+  killed a process. On the NAS, a single import reached the cap too (the rest
+  was page cache, which the kernel reclaimed 35 times without killing anything).
+
+So imports try without JavaScript first (falling back to it on an
+unrecognised failure) and run one at a time (`Queue::youtube` in `jobs.rs`).
+YouTube calls the path without JavaScript deprecated: if the log line
+"yt-dlp without JavaScript failed" starts showing up for every import, it has
+stopped working and every import pays for both attempts.
+
 ## Build speed (CI and deploys)
 
 Release builds on the same Mac, 10 cores. "Code-only" is what CI pays on almost
