@@ -40,7 +40,9 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
   something since that message was posted, the bot posts a new status at the
   bottom and deletes the old one, so the status is always the last message.
 - **Queue.** A semaphore lets `MAX_JOBS` jobs run at once; the rest wait and
-  see their place in line. Each user can have 3 jobs in flight. Every
+  see their place in line. YouTube imports also take a second, one-slot
+  semaphore before their download (one can need ~300 MB), so two never run
+  yt-dlp at once; uploads don't wait for it. Each user can have 3 jobs in flight. Every
   accepted job is also written to SQLite, so a deploy or a crash doesn't lose
   it: see [Surviving restarts](#surviving-restarts-srcpersistrs).
 - **Duplicates.** Telegram's `file_unique_id` identifies a file across
@@ -143,9 +145,12 @@ certificates.
 YouTube support adds two prebuilt binaries (about 41 MB in total): the official
 standalone `yt-dlp_linux` (`_aarch64` on arm64), checked against the release's
 `SHA2-256SUMS`, and a **QuickJS-NG** JavaScript engine (~2.5 MB). Since late
-2025 yt-dlp must run JavaScript to get YouTube audio. Its default runtime, Deno,
+2025 yt-dlp may need JavaScript to get YouTube audio. Its default runtime, Deno,
 is about 130 MB; QuickJS-NG does the job in a single static file, selected by
-`/etc/yt-dlp.conf`. The standalone yt-dlp needs a writable `/tmp` (distroless
+`/etc/yt-dlp.conf`. The bot first runs yt-dlp with `--no-js-runtimes` (2-3 s,
+~125 MB) and only falls back to QuickJS (6-10 s, ~300 MB) when that fails in a
+way it doesn't recognise; the fallback is logged. See
+[PERFORMANCE.md](PERFORMANCE.md#youtube-import-memory). The standalone yt-dlp needs a writable `/tmp` (distroless
 has one) and nothing else; its cache goes to `/data/.cache`. Don't run the
 container with a read-only `/tmp`.
 

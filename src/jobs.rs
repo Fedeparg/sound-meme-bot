@@ -96,6 +96,10 @@ pub fn job_limit(cfg: &Config, user: UserId) -> usize {
 #[derive(Clone)]
 pub struct Queue {
     permits: Arc<tokio::sync::Semaphore>,
+    /// YouTube imports run one at a time, whatever `MAX_JOBS` says: one can
+    /// need ~300 MB (yt-dlp, plus QuickJS if it falls back to JavaScript; see
+    /// `youtube::Js`), and two at once went over the container's 512 MB.
+    youtube: Arc<tokio::sync::Semaphore>,
     waiting: Arc<AtomicUsize>,
     per_user: Arc<Mutex<HashMap<UserId, usize>>>,
     /// `true` once shutdown starts. A `watch` channel holds one value that
@@ -108,6 +112,7 @@ impl Queue {
     pub fn new(max_jobs: usize) -> Self {
         Queue {
             permits: Arc::new(tokio::sync::Semaphore::new(max_jobs)),
+            youtube: Arc::new(tokio::sync::Semaphore::new(1)),
             waiting: Arc::new(AtomicUsize::new(0)),
             per_user: Arc::default(),
             stop: Arc::new(watch::Sender::new(false)),
@@ -407,7 +412,28 @@ async fn run(
         }
     }
 
-    // 1. Wait for a free slot, or for a shutdown. `waiting` is only for the
+    // 1a. A YouTube import first waits for the YouTube slot (see `Queue`).
+    //     Taken before the general slot, so a waiting import doesn't hold one
+    //     that an upload could use. Held until the download is done.
+    let youtube_permit = match &job.source {
+        Source::YouTube(_) => {
+            if state.queue.youtube.available_permits() == 0 {
+                status.set(YOUTUBE_WAIT).await;
+            }
+            let permit = tokio::select! {
+                biased;
+                _ = state.queue.stopping() => None,
+                p = state.queue.youtube.acquire() => Some(p),
+            };
+            let Some(permit) = permit else {
+                return Err(Interrupted.into());
+            };
+            Some(permit?)
+        }
+        Source::Telegram { .. } => None,
+    };
+
+    // 1b. Wait for a free slot, or for a shutdown. `waiting` is only for the
     //    status message. `biased` checks shutdown first, so a job never starts
     //    once shutdown has begun.
     let ahead = state.queue.waiting.fetch_add(1, Ordering::SeqCst);
@@ -445,6 +471,7 @@ async fn run(
         Source::YouTube(clip) => {
             status.set("⬇️ Downloading the clip from YouTube…").await;
             let got = youtube::download(&cfg.ytdlp_path, clip, work.path()).await?;
+            drop(youtube_permit); // the heavy part is over: the next import may start
             (got.path, Some(got.title))
         }
     };
@@ -759,6 +786,9 @@ fn plan_cut(
 }
 
 /// Status text while waiting for a free processing slot.
+/// Status while another YouTube import runs (they go one at a time).
+pub const YOUTUBE_WAIT: &str = "⏳ Waiting for another YouTube import to finish…";
+
 pub fn queued_text(waiting_ahead: usize) -> String {
     match waiting_ahead {
         0 => "⏳ Waiting for a free slot, you're next…".to_string(),
@@ -1296,6 +1326,97 @@ pub(crate) mod tests {
             media::extract_for_job(&bad, &original, None, "pcm_s16le", None, pcm(&nowhere))
                 .await
                 .is_err()
+        );
+    }
+
+    /// Two YouTube imports at once: the second waits for the first's download
+    /// (they can need ~300 MB each), while an upload doesn't wait for either.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn youtube_imports_download_one_at_a_time() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let audio = dir.path().join("a.wav");
+        make_clip(&audio, "300+150*mod(floor(t*7)*5,11)");
+        // A fake yt-dlp that notices if another copy is running (mkdir is atomic).
+        let (lock, overlap) = (dir.path().join("running"), dir.path().join("overlap"));
+        let ytdlp = dir.path().join("yt-dlp");
+        std::fs::write(
+            &ytdlp,
+            format!(
+                r#"#!/bin/sh
+out=""; prev=""
+for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
+mkdir "{lock}" 2>/dev/null || touch "{overlap}"
+sleep 0.3
+cp "{audio}" "$(dirname "$out")/clip.wav"
+echo "Clip"
+rmdir "{lock}" 2>/dev/null
+exit 0
+"#,
+                lock = lock.display(),
+                overlap = overlap.display(),
+                audio = audio.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ytdlp, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake = fake_telegram_with(&[], Default::default()).await;
+        let bot = bot_for(&fake);
+        let mut state = state_in(&dir.path().join("data"), "50").await;
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let path = ytdlp.to_string_lossy().into_owned();
+        state.cfg = Arc::new(
+            Config::from_lookup(move |k| match k {
+                "DATA_DIR" => Some(data.clone()),
+                "STORAGE_LIMIT_MB" => Some("50".into()),
+                "YTDLP_PATH" => Some(path.clone()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let go = |video: &'static str| {
+            let (bot, state) = (bot.clone(), state.clone());
+            async move {
+                let clip = youtube::Clip {
+                    video_id: video.to_string(),
+                    start_ms: 0,
+                    end_ms: 2_000,
+                };
+                let job = Job {
+                    chat: ChatId(42),
+                    user: UserId(42),
+                    message: MessageId(1),
+                    source_unique_id: clip.unique_id(),
+                    source: Source::YouTube(clip),
+                    labels: None,
+                    fallback_title: None,
+                };
+                let mut status = Status::post(
+                    bot.clone(),
+                    job.chat,
+                    job.message,
+                    state.activity.clone(),
+                    "⏳",
+                )
+                .await
+                .unwrap();
+                let id = persist::insert(&state.pool, &job).await.unwrap().unwrap();
+                let result = run(&bot, &state, &job, &mut status, &Tracked::new(id)).await;
+                persist::delete(&state.pool, id).await.unwrap();
+                result
+            }
+        };
+        let (a, b) = tokio::join!(go("aaaaaaaaaaa"), go("bbbbbbbbbbb"));
+        a.unwrap();
+        b.unwrap(); // the same audio: saved, then offered as similar
+        assert!(!overlap.exists(), "two yt-dlp ran at the same time");
+        let texts =
+            fake.calls_to("editMessageText").join("\n") + &fake.calls_to("sendMessage").join("\n");
+        assert!(
+            texts.contains("another YouTube import"),
+            "the second one said it waits: {texts}"
         );
     }
 
