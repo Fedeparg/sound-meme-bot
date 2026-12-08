@@ -669,7 +669,11 @@ mod tests {
 
         let after = restarted(&before);
         jobs::clear_scratch(&after.cfg).await;
-        assert!(!after.cfg.work_dir().exists(), "leftovers are gone");
+        assert_eq!(
+            std::fs::read_dir(after.cfg.work_dir()).unwrap().count(),
+            0,
+            "leftovers are gone"
+        );
         let resumed = resume_all(&bot, &after).await.unwrap();
         assert_eq!(
             (resumed.resumed, resumed.gave_up, resumed.over_limit),

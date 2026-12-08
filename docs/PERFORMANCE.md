@@ -182,5 +182,5 @@ What changed in `.github/workflows/ci.yml`:
 
 - **Inline search.** `LIKE '%word%'` is a full scan only when few rows match. With `LIMIT 50` and newest first, common words stop after 50 hits (0.25 ms). The worst case (a word that matches nothing) is 6 ms at 50k sounds, which a friends' bot will not reach. An FTS5 trigram index would add a migration, triggers, and a second copy of the text for no visible gain.
 - **ffprobe.** It still runs first: the codec decides copy vs FLAC and the duration decides the cut and the length limit, both before any work is done. About 30 ms.
-- **Download.** The file goes straight from the HTTP stream into one file; the original is `rename`d from `data/tmp` to `data/originals` (same filesystem), so there is no copy. Not measurable without a token.
+- **Download.** The file goes straight from the HTTP stream into one file; the original is moved from the work folder to `data/originals`. In production the work folder is a RAM disk (`WORK_DIR=/work`, a tmpfs), so that move is the job's only disk write besides the database: a copy of the finished original (tens of KB). Not measurable without a token.
 - **Pool size / memory.** 4 connections and 12 MB are fine for a 512 MB container.

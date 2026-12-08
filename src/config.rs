@@ -26,6 +26,11 @@ pub struct Config {
     pub max_jobs: usize,
     /// The `yt-dlp` program used for YouTube imports (`YTDLP_PATH`, default: found on PATH).
     pub ytdlp_path: PathBuf,
+    /// Scratch space for jobs (`WORK_DIR`, default `DATA_DIR/tmp`). Production
+    /// points it at a RAM disk (tmpfs, see compose.yaml) so downloads and
+    /// conversions never touch the NAS's disk; only the finished original is
+    /// written there. See [`Config::work_dir`].
+    work_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +91,7 @@ impl Config {
             ytdlp_path: non_empty(&get, "YTDLP_PATH")
                 .unwrap_or_else(|| "yt-dlp".into())
                 .into(),
+            work_dir: non_empty(&get, "WORK_DIR").map(PathBuf::from),
         })
     }
 
@@ -102,10 +108,12 @@ impl Config {
         self.data_dir.join("sounds.db")
     }
 
-    /// Scratch space for jobs. Inside DATA_DIR so moving a finished file into
-    /// `originals/` is a cheap rename on the same disk (same Docker volume).
+    /// Scratch space for jobs: `WORK_DIR`, or `DATA_DIR/tmp`. Files leave it
+    /// with [`crate::jobs::move_file`], which also works across filesystems.
     pub fn work_dir(&self) -> PathBuf {
-        self.data_dir.join("tmp")
+        self.work_dir
+            .clone()
+            .unwrap_or_else(|| self.data_dir.join("tmp"))
     }
 
     /// May `user` rename/delete a sound added by `added_by`? Owner or admin only.
@@ -154,6 +162,7 @@ mod tests {
             max_clip_seconds: 120,
             max_jobs: 2,
             ytdlp_path: "yt-dlp".into(),
+            work_dir: None,
         }
     }
 
@@ -497,10 +506,23 @@ mod tests {
     fn derived_paths_handle_a_trailing_slash() {
         let c = load(&[("DATA_DIR", "/d/")]).unwrap();
         assert_eq!(c.originals_dir(), PathBuf::from("/d/originals"));
+        assert_eq!(c.work_dir().parent(), Some(c.data_dir.as_path()));
+    }
+
+    #[test]
+    fn work_dir_can_live_elsewhere() {
+        let c = load(&[("DATA_DIR", "/d"), ("WORK_DIR", "/work")]).unwrap();
+        assert_eq!(c.work_dir(), PathBuf::from("/work"));
         assert_eq!(
-            c.work_dir().parent(),
-            Some(c.data_dir.as_path()),
-            "same disk for cheap renames"
+            c.originals_dir(),
+            PathBuf::from("/d/originals"),
+            "unchanged"
+        );
+        let blank = load(&[("DATA_DIR", "/d"), ("WORK_DIR", " ")]).unwrap();
+        assert_eq!(
+            blank.work_dir(),
+            PathBuf::from("/d/tmp"),
+            "blank means unset"
         );
     }
 }

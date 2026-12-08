@@ -165,6 +165,7 @@ All settings are environment variables. In production they live in GitHub's
 | `MAX_CLIP_SECONDS` | `20` | Longest clip accepted (uploads and YouTube) |
 | `YTDLP_PATH` | `yt-dlp` | The yt-dlp program for YouTube imports |
 | `MAX_JOBS` | `2` | Parallel downloads/conversions; the rest queue |
+| `WORK_DIR` | `DATA_DIR/tmp` | Scratch folder for jobs. compose.yaml sets `/work`, a 96 MB RAM disk (tmpfs), so downloads never touch the disk |
 | `RUST_LOG` | `info` | Log level |
 
 **Leaked token:** `/revoke` in BotFather, then update the `TELOXIDE_TOKEN`
@@ -284,7 +285,7 @@ still queued, never both.
 - **Limits.** Resumed jobs take their users' slots (`job_limit`) before the bot
   takes new messages. Anything over the limit (say `ADMIN_ID` changed) is
   dropped, newest first, with a message.
-- **Leftovers.** `DATA_DIR/tmp/` is emptied at startup: a resumed job starts in
+- **Leftovers.** The work folder (`WORK_DIR`) is emptied at startup (its contents, since it can be a mount point): a resumed job starts in
   a fresh scratch folder and never needs the old files. A voice the old run
   sent with "💾 Saving…" but never saved is deleted (its id is in the row).
 - **Unreadable rows** (only possible by editing the database by hand) are
