@@ -164,7 +164,7 @@ pub async fn hold_and_ask(bot: &TgBot, state: &AppState, h: &Held<'_>) -> Result
     };
 
     tokio::fs::create_dir_all(cfg.pending_dir()).await?;
-    tokio::fs::rename(h.original, &dest).await?;
+    jobs::move_file(h.original, &dest).await?;
     let id = match similar::hold(
         &state.pool,
         &NewPending {

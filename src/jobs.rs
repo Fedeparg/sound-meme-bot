@@ -706,7 +706,7 @@ pub(crate) async fn save(state: &AppState, s: &ToSave<'_>) -> Result<(i64, u64)>
     let relative = format!("originals/{}.mka", s.source_unique_id);
     let dest = cfg.data_dir.join(&relative);
     tokio::fs::create_dir_all(cfg.originals_dir()).await?;
-    tokio::fs::rename(s.original, &dest).await?;
+    move_file(s.original, &dest).await?;
 
     let new = NewSound {
         labels: s.labels.clone(),
@@ -799,12 +799,50 @@ pub fn queued_text(waiting_ahead: usize) -> String {
 
 /// Empty the scratch folder. Called at startup: whatever an interrupted run
 /// left there is useless, because resumed jobs start over in a fresh folder.
+///
+/// Only what's inside goes: the folder itself may be a mount point (a tmpfs),
+/// which can't be removed.
 pub async fn clear_scratch(cfg: &Config) {
-    match tokio::fs::remove_dir_all(cfg.work_dir()).await {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => log::warn!("could not empty {}: {e}", cfg.work_dir().display()),
+    let dir = cfg.work_dir();
+    let mut entries = match tokio::fs::read_dir(&dir).await {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => return log::warn!("could not empty {}: {e}", dir.display()),
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let removed = match entry.file_type().await {
+            Ok(t) if t.is_dir() => tokio::fs::remove_dir_all(&path).await,
+            _ => tokio::fs::remove_file(&path).await,
+        };
+        if let Err(e) = removed {
+            log::warn!("could not remove {}: {e}", path.display());
+        }
     }
+}
+
+/// Move a file, like `rename`, but also from one filesystem to another (the
+/// work folder can be a RAM disk). Across filesystems it copies to a hidden
+/// name next to `to` first and renames that, so `to` never exists half-written,
+/// then deletes `from`.
+pub(crate) async fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match tokio::fs::rename(from, to).await {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        other => return other,
+    }
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    let partial = to.with_file_name(format!(".{name}.partial"));
+    let copied = async {
+        tokio::fs::copy(from, &partial).await?;
+        tokio::fs::File::open(&partial).await?.sync_all().await?;
+        tokio::fs::rename(&partial, to).await
+    }
+    .await;
+    if let Err(e) = copied {
+        let _ = tokio::fs::remove_file(&partial).await;
+        return Err(e);
+    }
+    tokio::fs::remove_file(from).await
 }
 
 async fn download(bot: &TgBot, file_id: &FileId, dest: &Path) -> Result<()> {
@@ -1169,8 +1207,54 @@ pub(crate) mod tests {
         std::fs::write(stale.join("input"), b"half a file").unwrap();
         std::fs::write(cfg.work_dir().join("loose"), b"x").unwrap();
         clear_scratch(&cfg).await;
-        assert!(!cfg.work_dir().exists());
-        assert!(dir.path().exists(), "only the scratch folder goes");
+        // Emptied, not removed: on the NAS the folder is a tmpfs mount point.
+        assert_eq!(std::fs::read_dir(cfg.work_dir()).unwrap().count(), 0);
+        assert!(dir.path().exists(), "only the scratch folder's contents go");
+    }
+
+    #[tokio::test]
+    async fn move_file_moves_within_a_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("a"), dir.path().join("b.mka"));
+        std::fs::write(&from, b"sound").unwrap();
+        move_file(&from, &to).await.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"sound");
+        assert!(!from.exists());
+        let missing = move_file(&from, &to).await.unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(
+            std::fs::read(&to).unwrap(),
+            b"sound",
+            "a failed move changes nothing"
+        );
+    }
+
+    /// The production case: from a tmpfs to the data volume. Runs where
+    /// /dev/shm (a tmpfs on Linux, including CI) is on a different
+    /// filesystem than the temp folder; skipped elsewhere (macOS).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn move_file_copies_across_filesystems() {
+        use std::os::unix::fs::MetadataExt;
+        let disk = tempfile::tempdir().unwrap();
+        let Ok(ram) = tempfile::tempdir_in("/dev/shm") else {
+            eprintln!("no /dev/shm here: skipped");
+            return;
+        };
+        let dev = |p: &Path| std::fs::metadata(p).unwrap().dev();
+        if dev(ram.path()) == dev(disk.path()) {
+            eprintln!("/dev/shm is on the same filesystem here: skipped");
+            return;
+        }
+        let from = ram.path().join("original.mka");
+        let to = disk.path().join("yt-abc.mka");
+        let body: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        std::fs::write(&from, &body).unwrap();
+        move_file(&from, &to).await.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), body);
+        assert!(!from.exists(), "the source is deleted");
+        let left: Vec<_> = std::fs::read_dir(disk.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "no .partial left behind: {left:?}");
     }
 
     // ---- the whole pipeline, against a fake Telegram and the real ffmpeg ----
