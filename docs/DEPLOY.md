@@ -47,7 +47,7 @@ Settings → Environments → `production`:
 | `NOTIFY_CHAT_ID` | Variable | Chat where the NAS bot writes to you |
 | `ADMIN_ID` | Variable | Your Telegram user ID (can rename/delete any sound) |
 | `DATA_PATH` | Variable | Optional. Default `/mnt/user/appdata/sound-meme-bot/data` |
-| `STORAGE_LIMIT_MB`, `STORAGE_WARN_MB`, `MAX_CLIP_SECONDS`, `MAX_JOBS` | Variable | Optional. Defaults 1024, 800, 20, 2 |
+| `STORAGE_LIMIT_MB`, `STORAGE_WARN_MB`, `MAX_CLIP_SECONDS`, `MAX_JOBS` | Variable | Optional. Defaults 1024, 800, 20, 3 |
 
 Your own user ID: message @userinfobot, or send anything to the bot and check its log.
 Keep a copy of both tokens in your password manager. The deploy writes them into a

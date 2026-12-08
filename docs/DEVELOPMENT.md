@@ -40,9 +40,13 @@ you ──file──▶ handler ──spawn──▶ background job (max MAX_JOB
   something since that message was posted, the bot posts a new status at the
   bottom and deletes the old one, so the status is always the last message.
 - **Queue.** A semaphore lets `MAX_JOBS` jobs run at once; the rest wait and
-  see their place in line. YouTube imports also take a second, one-slot
-  semaphore before their download (one can need ~300 MB), so two never run
-  yt-dlp at once; uploads don't wait for it. Each user can have 3 jobs in flight. Every
+  see their place in line. A job holds its slot only for the heavy part
+  (download, ffmpeg, fingerprint): it gives it back before sending anything
+  to Telegram, because Telegram's limit of about one message per second per
+  chat can keep a job waiting for seconds with nothing to compute. YouTube
+  imports also take a second, one-slot semaphore before their download (one
+  can need ~300 MB), so two never run yt-dlp at once; uploads don't wait for
+  it. Each user can have 3 jobs in flight. Every
   accepted job is also written to SQLite, so a deploy or a crash doesn't lose
   it: see [Surviving restarts](#surviving-restarts-srcpersistrs).
 - **Duplicates.** Telegram's `file_unique_id` identifies a file across
@@ -175,7 +179,7 @@ All settings are environment variables. In production they live in GitHub's
 | `ADMIN_ID` | unset | Telegram user ID that can rename/delete anything |
 | `MAX_CLIP_SECONDS` | `20` | Longest clip accepted (uploads and YouTube) |
 | `YTDLP_PATH` | `yt-dlp` | The yt-dlp program for YouTube imports |
-| `MAX_JOBS` | `2` | Parallel downloads/conversions; the rest queue |
+| `MAX_JOBS` | `3` | Jobs converting at once (download, ffmpeg, fingerprint); the rest queue |
 | `WORK_DIR` | `DATA_DIR/tmp` | Scratch folder for jobs. compose.yaml sets `/work`, a 128 MB RAM disk (tmpfs), so downloads never touch the disk |
 | `RUST_LOG` | `info` | Log level |
 
@@ -330,7 +334,7 @@ is never reported as a crash.
 
 Known limits: a job that panics (a bug) keeps its row until the next start,
 which retries it (and gives up after 3). The retry cap can't tell which job
-killed the bot: a job running next to the culprit (`MAX_JOBS` is 2) loses an
+killed the bot: a job running next to the culprit (`MAX_JOBS` is 3 by default) loses an
 attempt each time too, and can be given up alongside it. Telegram doesn't say whether a voice
 upload cut off mid-request arrived, so a hard kill exactly then can leave one
 stray voice.
