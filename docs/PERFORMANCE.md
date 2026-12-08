@@ -174,7 +174,7 @@ CI on GitHub's runners, one merge to `main`, before this change:
 | Deploy on the NAS | ~45 s, 20 s of which is the "stayed up" check |
 
 What changed in `.github/workflows/ci.yml`:
-- ffmpeg is copied out of the `mwader/static-ffmpeg` image the Dockerfile uses instead of installed with `apt-get`: seconds instead of 30-70 s, and the tests run production's exact ffmpeg.
+- ffmpeg is copied out of the `mwader/static-ffmpeg` image the Dockerfile uses instead of installed with `apt-get`: seconds instead of 30-70 s. (Production now runs a minimal build of the same ffmpeg version; the image build checks it against the bot's commands, see DEVELOPMENT.md.)
 - The Docker build runs alongside the tests instead of after them. On `main` it publishes `:<sha>` only; `:latest` moves in a small job once both pass. Deploys still wait for the whole workflow to be green.
 - Merges to `main` that only touch docs (`*.md`, `docs/`, `assets/`) skip CI: no image, no deploy.
 
