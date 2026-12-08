@@ -87,7 +87,7 @@ impl Config {
             notify,
             admin_id,
             max_clip_seconds: parse_or(&get, "MAX_CLIP_SECONDS", 20)?,
-            max_jobs: parse_or(&get, "MAX_JOBS", 2)?.max(1),
+            max_jobs: parse_or(&get, "MAX_JOBS", 3)?.max(1),
             ytdlp_path: non_empty(&get, "YTDLP_PATH")
                 .unwrap_or_else(|| "yt-dlp".into())
                 .into(),
@@ -234,7 +234,7 @@ mod tests {
         assert!(c.notify.is_none());
         assert_eq!(c.admin_id, None);
         assert_eq!(c.max_clip_seconds, 20);
-        assert_eq!(c.max_jobs, 2);
+        assert_eq!(c.max_jobs, 3);
         assert_eq!(c.ytdlp_path, PathBuf::from("yt-dlp"));
     }
 
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(c.data_dir, PathBuf::from("./data"));
         assert_eq!(c.admin_id, None);
         assert_eq!(c.max_clip_seconds, 20);
-        assert_eq!(c.max_jobs, 2);
+        assert_eq!(c.max_jobs, 3);
         assert_eq!(c.ytdlp_path, PathBuf::from("yt-dlp"));
         assert!(c.notify.is_none());
     }

@@ -91,7 +91,7 @@ jobs:
           STORAGE_LIMIT_MB: ${{ vars.STORAGE_LIMIT_MB || '1024' }}
           STORAGE_WARN_MB: ${{ vars.STORAGE_WARN_MB || '800' }}
           MAX_CLIP_SECONDS: ${{ vars.MAX_CLIP_SECONDS || '20' }}
-          MAX_JOBS: ${{ vars.MAX_JOBS || '2' }}
+          MAX_JOBS: ${{ vars.MAX_JOBS || '3' }}
         run: |
           if [ -z "$TELOXIDE_TOKEN" ]; then
             echo "::error::The TELOXIDE_TOKEN secret is missing from the production environment."
