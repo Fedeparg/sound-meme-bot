@@ -182,6 +182,56 @@ YouTube calls the path without JavaScript deprecated: if the log line
 "yt-dlp without JavaScript failed" starts showing up for every import, it has
 stopped working and every import pays for both attempts.
 
+## Load test: many users at once (measured in Docker)
+
+The whole bot in Docker with the production limits (2 CPUs, 512 MB, no swap,
+job files on a 96 MB RAM disk), talking to a fake Bot API that plays a
+scripted burst and timestamps every reply. The library was seeded with 2,000
+fingerprinted sounds (61 MB database). Same M-series Mac as above, so CPU
+times on the NAS will be higher; the shape of the results is what carries
+over.
+
+The burst: 80 users send 168 uploads within 20 s (voice notes, mp3/m4a, wav
+documents, 720p and 1080p phone videos with times, 24 real YouTube links),
+while 300 other users run 20 inline searches per second for 4 minutes.
+
+| | Before | Slot freed early | Slot freed early, `MAX_JOBS=3` |
+|---|---|---|---|
+| Queue wait, file uploads (median / max) | 29 / 101 s | 1.4 / 4.4 s | 0.4 / 2.8 s |
+| Answer, median (update to final reply) | 31 s | 4 s | 4 s |
+| CPU while uploads run (median / max of 2) | 0.33 / 1.1 | 0.63 / 1.7 | 0.67 / 1.9 |
+| Peak memory (cgroup) | 141 MB | 149 MB | 156 MB |
+| Inline search (median / p99) | 60 / 100 ms | 60 / 100 ms | 60 / 100 ms |
+
+(The last two columns also use the minimal ffmpeg; `MAX_JOBS=4` gave the same
+waits as 3, with more time spent waiting for a CPU.)
+
+What limited it:
+
+- **Before: Telegram's rate limit, while holding a slot.** A voice note needs
+  about 0.3 s of work but kept its slot for about 1.3 s: Telegram allows about
+  one message per second per chat, so the voice (and each similar sound shown
+  for a near-duplicate) waited for the previous message in that chat. The
+  CPU sat at a third of a core while a hundred jobs queued. Jobs now give
+  their slot back once the fingerprint is done (see `run` in `jobs.rs`).
+- **With 3x the users (504 distinct uploads in 20 s):** 2 slots kept the CPU
+  at about 1.2 cores even with 300 jobs queued (a slot is still part I/O:
+  the download, status edits, SQLite). 3 slots reached the 2-CPU ceiling
+  (1.6-1.8 cores) and drained the queue about 37% faster. More slots only
+  add waiting for a CPU. Hence the default of 3.
+- **The final ceiling is Telegram's 30 messages per second per bot.** In
+  that burst, sends were pinned at exactly 30/s for about 50 s; at 2-4
+  messages per upload that is 8-15 uploads per second, whatever the CPU.
+- **YouTube imports** run one at a time on purpose and wait on YouTube's
+  servers (2-3 s each, CPU nearly idle). In 3 of 10 runs one import failed
+  without JavaScript and retried with QuickJS (213 MB on its own); once that
+  coincided with the heaviest burst and memory reached the 512 MB limit (the
+  kernel dropped cached files, nothing was killed). So 512 MB stays.
+- **Searches** cost about 3.5 ms of CPU each and were unaffected by uploads.
+- **The bot itself** grows from 15 to 45-65 MB under load (SQLite caches,
+  allocator, jobs waiting on Telegram) and stays there; it does not keep
+  growing.
+
 ## Build speed (CI and deploys)
 
 Release builds on the same Mac, 10 cores. "Code-only" is what CI pays on almost
