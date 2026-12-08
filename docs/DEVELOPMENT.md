@@ -142,9 +142,26 @@ automatically ([DEPLOY.md](DEPLOY.md)). Merges that only change docs (`*.md`,
 `docs/`, `assets/`) skip CI on `main`: there is nothing new to build or deploy.
 
 **What's in the image.** It's a multi-stage build. Dependencies are compiled in
-their own cached layer. ffmpeg comes as prebuilt static binaries (not
-compiled), and the runtime is distroless: no shell, just glibc and CA
-certificates.
+their own cached layer, and the runtime is distroless: no shell, just glibc
+and CA certificates.
+
+**ffmpeg is a minimal static build** (stage `ffmpeg-build`): only the
+containers and codecs people send (Ogg, MP4/M4A/MOV, Matroska/WebM, MP3, WAV,
+FLAC, AAC, AMR...), Opus and FLAC to write, and HTTPS (via mbedtls) because
+yt-dlp runs ffmpeg on YouTube's URLs to cut sections. About 4.5 MB per binary
+instead of 100+ MB. The size isn't the point: a full build spends 30-45 MB of
+memory and ~25 ms per run just starting (patching 160k pointers, running every
+bundled library's init code), so ffprobe on a voice note took 31 MB; this one
+takes 3-12 MB per run. Sources are checksum-pinned; the stage takes 2-3
+minutes cold and comes from the build cache afterwards.
+
+Stage `ffmpeg` then runs [`docker/ffmpeg-check.sh`](../docker/ffmpeg-check.sh):
+it makes one test file per kind of upload with a full ffmpeg (`ffmpeg-full`,
+`mwader/static-ffmpeg`) and runs the bot's exact ffprobe and ffmpeg commands
+on each, whole and cut. If anything fails, the image doesn't build. When you
+add a format to the bot, add it to the configure flags and to the check. The
+tests in CI use that full ffmpeg too, since they generate their audio with
+filters and encoders the minimal build doesn't have.
 
 YouTube support adds two prebuilt pieces: the official yt-dlp release
 (`yt-dlp_linux.zip`, `_aarch64` on arm64), checked against the release's
