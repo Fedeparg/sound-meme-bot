@@ -82,7 +82,7 @@ RUN sh /ffmpeg-check.sh
 # yt-dlp breaks whenever YouTube changes: bump YTDLP_VERSION often (see README).
 FROM debian:trixie-slim AS ytdlp
 ARG TARGETARCH
-ARG YTDLP_VERSION=2026.12.06
+ARG YTDLP_VERSION=2026.12.12
 ARG QJS_VERSION=v0.18.0
 # SHA-256 of the QuickJS-NG binaries (GitHub shows them next to each release asset).
 ARG QJS_SHA256_AMD64=85ded23b9fabe8c1644fc40a8d2bbdd71157affcbd807359c618cc717ee24d7d
