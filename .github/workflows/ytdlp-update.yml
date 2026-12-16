@@ -77,7 +77,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git switch -c "$BRANCH"
           git commit -am "Bump yt-dlp from $CURRENT to $LATEST"
-          git push origin "$BRANCH"
+          # Force: a previous run may have pushed this branch and then failed
+          # to open the PR; a retry makes a new commit and must not be rejected.
+          git push --force origin "$BRANCH"
           url="$(gh pr create --base main --head "$BRANCH" \
             --title "Bump yt-dlp from $CURRENT to $LATEST" \
             --body "Automatic daily check: yt-dlp [$LATEST](https://github.com/yt-dlp/yt-dlp/releases/tag/$LATEST) is out. This bumps \`YTDLP_VERSION\` in the Dockerfile; the build checks the binary against the release's \`SHA2-256SUMS\`. Merge once CI is green to deploy it.")"
