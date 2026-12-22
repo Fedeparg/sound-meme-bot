@@ -1,5 +1,11 @@
 # Continuous deployment to the NAS through a self-hosted runner.
 #
+# BEING REPLACED by a pull-based deploy (docs/DEPLOY.md): CI tags the image
+# `:production` and the NAS pulls it, with no runner and no Docker socket in
+# any container. Setting the repository variable PULL_DEPLOY to `true` turns
+# this workflow off; until then it works exactly as before. It will be deleted
+# once the NAS side has run for a while.
+#
 # Runs when the `CI` workflow FINISHES GREEN on a push to `main` (i.e. after a PR
 # you merged), never on PRs. It does not build anything: it pulls the image CI
 # already built and tested for that exact commit (ghcr.io/…:<sha>) and restarts
@@ -50,6 +56,7 @@ jobs:
   deploy:
     if: >-
       github.repository == 'Fedeparg/sound-meme-bot' &&
+      vars.PULL_DEPLOY != 'true' &&
       ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
        (github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.event == 'push' &&

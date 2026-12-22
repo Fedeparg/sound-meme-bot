@@ -65,7 +65,7 @@ Clips can be up to 20 seconds. Every rule and edge case is in the
 | 📖 [User guide](docs/USAGE.md) | Everything the bot understands: captions, trimming, YouTube, limits |
 | 🛠️ [Development](docs/DEVELOPMENT.md) | How it works, running it locally, configuration, tests |
 | ⏱️ [Performance](docs/PERFORMANCE.md) | Measured CPU, memory and timings per job, and what was optimised |
-| 🚀 [Deploying](docs/DEPLOY.md) | The self-hosted setup: GitHub runner, secrets, rollback |
+| 🚀 [Deploying](docs/DEPLOY.md) | The self-hosted setup: pull-based deploy, rollback |
 | 🤖 [BotFather setup](docs/botfather.md) | Name, description, commands and avatar for the bot |
 
 ## Run your own
