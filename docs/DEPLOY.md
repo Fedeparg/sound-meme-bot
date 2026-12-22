@@ -57,6 +57,9 @@ The image is public (the code is too), so the NAS pulls it without credentials.
   The steps are in the NAS-side README.
 - **Automatic:** if a new image doesn't stay up, the NAS goes back to the image it
   was running, alerts the owner, and skips that image until `:production` moves.
+  Caveat: the bot runs its database migrations at startup. If the new image
+  migrated the database before failing, the older image may refuse to start on
+  it; then fix forward or restore `data/` from the appdata backup.
 
 Docs-only commits have no image (CI skips them on `main`): pick the SHA of the
 latest green **CI** run instead.
