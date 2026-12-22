@@ -1,10 +1,13 @@
-# Production runs this file from the deploy workflow (.github/workflows/deploy.yml)
-# on the NAS's self-hosted runner. Locally: `docker compose up -d --build`.
+# Locally: `docker compose up -d --build`.
+# Production does NOT read this file: the NAS keeps its own copy (without
+# `build:`, image pinned by digest) and pulls the `:production` image.
+# Changing limits, volumes or environment here? Copy the change to the NAS by
+# hand (docs/DEPLOY.md).
 name: sound-meme-bot
 
 services:
   sound-meme-bot:
-    # The deploy sets IMAGE to the exact commit CI tested (…:<sha>).
+    # Set IMAGE to run a published image, e.g. …:<sha> or …:production.
     image: ${IMAGE:-ghcr.io/fedeparg/sound-meme-bot:latest}
     build: .
     restart: unless-stopped
@@ -23,8 +26,8 @@ services:
     tmpfs:
       - /work:size=128m,mode=1777
     volumes:
-      # Production: DATA_PATH is an absolute folder on the NAS (outside the
-      # runner's throwaway workspace). Locally: ./data, which must be owned
+      # Production: an absolute folder on the NAS (set in its own copy of
+      # this file). Locally: ./data, which must be owned
       # by 99:100 or the bot can't write:  mkdir -p data && chown 99:100 data
       - ${DATA_PATH:-./data}:/data
     # Unraid's appdata belongs to nobody:users (99:100).

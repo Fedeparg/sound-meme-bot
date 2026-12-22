@@ -90,15 +90,23 @@ jobs:
           context: .
           push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           tags: ${{ env.IMAGE }}:${{ github.sha }}
+          # Lets the NAS report which commit it deployed.
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
   # main only: tests and image are both good, so point :latest (the default in
-  # compose.yaml) at this commit's image. Re-tags in the registry; no rebuild.
+  # compose.yaml) and :production at this commit's image. Re-tags in the
+  # registry; no rebuild. The NAS polls :production and deploys it, so this
+  # job is the deploy gate: never for PRs, forks or other branches.
   latest:
-    name: Tag latest
+    name: Tag latest and production
     needs: [test, docker]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'Fedeparg/sound-meme-bot' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -109,7 +117,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Tag ${{ github.sha }} as latest
+      - name: Tag ${{ github.sha }} as latest and production
         run: |
           IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
-          docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$GITHUB_SHA"
+          docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:production" "$IMAGE:$GITHUB_SHA"
